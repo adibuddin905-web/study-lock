@@ -8,13 +8,14 @@ Two separate modes:
                  beside it (split screen, adjustable)
 Prayer break pauses everything (timer, video, audio); the screen stays locked.
 Video speed 0.5x-3x with configurable shortcuts. The sidebar 'Update' button updates the exe in place.
+Scientific calculator (sidebar page, lock screen and study room) and a laser pointer in the PDF reader.
 Plus stopwatch, daily hours, streaks and a 14-day chart.
 
 Needs Python 3.9+ (Windows). The study room uses 'pywebview' (Edge WebView2) and 'pymupdf'
 (PDF engine); the GitHub build installs both for you.
 Run:  pythonw study_lock.py
 """
-import sys, os, json, time, ctypes, re, queue, secrets, threading, subprocess, collections
+import sys, os, json, time, ctypes, re, queue, secrets, threading, subprocess, collections, math
 import http.server
 import urllib.parse
 import urllib.request
@@ -73,6 +74,165 @@ def vt(sec):
     sec = max(0, int(sec))
     h, m, x = sec // 3600, sec % 3600 // 60, sec % 60
     return f"{h}:{m:02d}:{x:02d}" if h else f"{m}:{x:02d}"
+
+# ----------------------------------------------------------------- calculator engine (no eval)
+_CALC_TOK = re.compile(r"\s*(?:(\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)|([A-Za-z]+)|(.))")
+
+
+def calc_eval(src, deg=True, ans=0.0):
+    """Safe scientific-calculator parser. Raises ValueError (or a math error) for bad input."""
+    s = (src or "")
+    for a, b in (("\u00d7", "*"), ("\u00f7", "/"), ("\u2212", "-"), ("\u03c0", "pi"), ("\u221a", "sqrt"),
+                 ("**", "^")):
+        s = s.replace(a, b)
+    toks, pos = [], 0
+    while pos < len(s):
+        m = _CALC_TOK.match(s, pos)
+        if not m:
+            break
+        pos = m.end()
+        if m.group(1) is not None:
+            toks.append(("n", float(m.group(1))))
+        elif m.group(2) is not None:
+            toks.append(("i", m.group(2).lower()))
+        elif m.group(3) is not None and m.group(3).strip():
+            toks.append(("o", m.group(3)))
+    if not toks:
+        raise ValueError("empty")
+    st = {"p": 0}
+    k = (math.pi / 180.0) if deg else 1.0
+
+    def fact(v):
+        if v < 0 or v != int(v) or v > 170:
+            raise ValueError("factorial")
+        return float(math.factorial(int(v)))
+
+    def tan(x):
+        if abs(math.cos(x * k)) < 1e-12:
+            raise ValueError("tan undefined")
+        return math.tan(x * k)
+
+    consts = {"pi": math.pi, "e": math.e}
+    funcs = {
+        "sin": lambda x: math.sin(x * k), "cos": lambda x: math.cos(x * k), "tan": tan,
+        "asin": lambda x: math.asin(x) / k, "acos": lambda x: math.acos(x) / k, "atan": lambda x: math.atan(x) / k,
+        "sinh": math.sinh, "cosh": math.cosh, "tanh": math.tanh,
+        "ln": math.log, "log": math.log10, "sqrt": math.sqrt, "cbrt": lambda x: math.copysign(abs(x) ** (1 / 3), x),
+        "abs": abs, "exp": math.exp, "floor": math.floor, "ceil": math.ceil,
+        "round": lambda x: math.floor(x + 0.5), "fact": fact,
+    }
+
+    def isop(v):
+        p = st["p"]
+        return p < len(toks) and toks[p][0] == "o" and toks[p][1] == v
+
+    def starts_operand():
+        p = st["p"]
+        return p < len(toks) and (toks[p][0] in ("n", "i") or (toks[p][0] == "o" and toks[p][1] == "("))
+
+    def expr():
+        v = term()
+        while isop("+") or isop("-"):
+            o = toks[st["p"]][1]
+            st["p"] += 1
+            r = term()
+            v = v + r if o == "+" else v - r
+        return v
+
+    def term():
+        v = unary()
+        while True:
+            if isop("*") or isop("/"):
+                o = toks[st["p"]][1]
+                st["p"] += 1
+                r = unary()
+                v = v * r if o == "*" else v / r
+            elif starts_operand():
+                p = st["p"]
+                if toks[p][0] == "n" and toks[p - 1][0] == "n":
+                    raise ValueError("two numbers in a row")
+                v = v * unary()
+            else:
+                return v
+
+    def unary():
+        if isop("-"):
+            st["p"] += 1
+            return -unary()
+        if isop("+"):
+            st["p"] += 1
+            return unary()
+        return power()
+
+    def power():
+        b = postfix()
+        if isop("^"):
+            st["p"] += 1
+            return math.pow(b, unary())
+        return b
+
+    def postfix():
+        v = primary()
+        while True:
+            if isop("!"):
+                st["p"] += 1
+                v = fact(v)
+            elif isop("%"):
+                st["p"] += 1
+                v = v / 100.0
+            else:
+                return v
+
+    def primary():
+        p = st["p"]
+        if p >= len(toks):
+            raise ValueError("syntax")
+        t, v = toks[p]
+        if t == "n":
+            st["p"] += 1
+            return v
+        if t == "o" and v == "(":
+            st["p"] += 1
+            r = expr()
+            if not isop(")"):
+                raise ValueError("syntax")
+            st["p"] += 1
+            return r
+        if t == "i":
+            st["p"] += 1
+            if v in consts:
+                return consts[v]
+            if v == "ans":
+                return float(ans)
+            f = funcs.get(v)
+            if f is None:
+                raise ValueError("unknown " + v)
+            if isop("("):
+                st["p"] += 1
+                a = expr()
+                if not isop(")"):
+                    raise ValueError("syntax")
+                st["p"] += 1
+            else:
+                a = power()
+            return f(a)
+        raise ValueError("syntax")
+
+    result = expr()
+    if st["p"] != len(toks):
+        raise ValueError("syntax")
+    return float(result)
+
+
+def calc_fmt(v):
+    if v != v or v in (float("inf"), float("-inf")):
+        return "Error"
+    if abs(v) < 1e-12:
+        return "0"
+    r = float(f"{v:.12g}")
+    text = repr(r)
+    return text[:-2] if text.endswith(".0") else text
+
 
 def today_key():
     return dt.date.today().isoformat()
@@ -403,6 +563,22 @@ button,select,input,textarea{font-family:inherit}
 .pages.night .page img{filter:invert(1) hue-rotate(180deg)}
 .pmsg{position:absolute;top:40px;left:0;right:0;text-align:center;color:var(--mut);font-size:14px;padding:0 20px;display:none}
 .tbox{position:absolute;z-index:10;background:rgba(255,255,255,.88);border:1px dashed #4f8cff;color:#000;resize:none;outline:none;font-family:Helvetica,Arial,sans-serif;line-height:1.2;padding:2px;overflow:hidden;user-select:text;-webkit-user-select:text}
+.page canvas.lz{pointer-events:none}
+#calc{display:none;position:absolute;left:12px;top:60px;width:318px;z-index:120;background:var(--sur);border:1px solid var(--line);border-radius:14px;box-shadow:0 12px 40px rgba(0,0,0,.55)}
+#chead{display:flex;align-items:center;gap:8px;padding:10px 12px;cursor:move;border-bottom:1px solid var(--line)}
+#chead b{flex:1;font-size:11px;letter-spacing:1px;color:var(--mut);text-transform:uppercase}
+#cbody{padding:10px 12px 12px}
+#cin{width:100%;background:var(--sur2);border:1px solid var(--line);border-radius:9px;color:var(--text);font-size:18px;padding:9px 10px;text-align:right;outline:none;user-select:text;-webkit-user-select:text}
+#cin:focus{border-color:var(--accent)}
+#cout{height:32px;text-align:right;font-size:20px;font-weight:700;color:var(--good);padding:5px 2px 0}
+#cpad{display:grid;grid-template-columns:repeat(5,1fr);gap:5px}
+.cb{border:0;background:var(--sur2);color:var(--text);border-radius:8px;font-size:13px;font-weight:700;padding:9px 0;cursor:pointer}
+.cb:hover{filter:brightness(1.3)}
+.cb.op{background:#2d333b}
+.cb.eq{background:var(--accent);color:#fff}
+#chist{margin-top:8px;max-height:84px;overflow:auto;font-size:12px;color:var(--mut)}
+#chist div{padding:3px 6px;cursor:pointer;border-radius:5px}
+#chist div:hover{background:var(--sur2)}
 /* ---- drawer / toast ---- */
 #drawer{display:none;position:absolute;right:12px;top:60px;width:350px;max-height:calc(100% - 80px);overflow:auto;z-index:60;background:var(--sur);border:1px solid var(--line);border-radius:14px;padding:16px;box-shadow:0 12px 40px rgba(0,0,0,.55)}
 .lbl{font-size:10px;font-weight:700;letter-spacing:1px;color:var(--mut);text-transform:uppercase;margin:0 0 8px}
@@ -437,6 +613,7 @@ button,select,input,textarea{font-family:inherit}
   <div class="seg" id="views" style="display:none"><button id="v-video" onclick="setView('video')">Video</button><button id="v-split" class="on" onclick="setView('split')">Split</button><button id="v-pdf" onclick="setView('pdf')">PDF</button></div>
   <button class="b" id="swapb" style="display:none" onclick="doSwap()">Swap sides</button>
   <button class="b" id="vpp" style="display:none" onclick="toggle()">Pause video</button>
+  <button class="b" id="cbtn" onclick="toggleCalc()">Calculator</button>
   <button class="b" id="dbtn" onclick="toggleDrawer()">Doubts</button>
   <button class="b warn" id="pbtn" onclick="prayerToggle()">Prayer break</button>
   <div id="prog"></div>
@@ -460,6 +637,7 @@ button,select,input,textarea{font-family:inherit}
     <button class="tool" id="t-pen" onclick="setTool('pen')">Pen</button>
     <button class="tool" id="t-text" onclick="setTool('text')">Text</button>
     <button class="tool" id="t-erase" onclick="setTool('erase')">Eraser</button>
+    <button class="tool" id="t-laser" onclick="setTool('laser')" title="Temporary laser pointer: hold the mouse button and move; the trail fades away">Laser</button>
     <span id="sw"></span>
     <span id="hlmode" style="display:none"><button class="tool on" id="hm-free" onclick="setHlMode('free')" title="Draw freely like a marker">Free</button> <button class="tool" id="hm-text" onclick="setHlMode('text')" title="Drag over text: highlights whole words, line by line">Text</button></span>
     <input type="range" id="thick" style="display:none"><span id="thv"></span>
@@ -485,6 +663,8 @@ button,select,input,textarea{font-family:inherit}
   <div id="keys" style="display:none;margin-top:14px"><div class="lbl">Video shortcuts (click, then press a key)</div><div id="klist"></div><button class="b" style="margin-top:6px" onclick="resetKeys()">Reset to defaults</button></div>
  </div>
 </div>
+<div id="calc"><div id="chead"><b>Calculator</b><button class="cb" id="cdeg" style="padding:5px 10px" onclick="calcDeg()">DEG</button><button class="cb" style="padding:5px 10px" onclick="toggleCalc()">&times;</button></div>
+ <div id="cbody"><input id="cin" autocomplete="off" placeholder="Type, or use the keys"><div id="cout"></div><div id="cpad"></div><div id="chist"></div></div></div>
 <div id="dragcover"></div><div id="toast"></div>
 <script>
 var K=new URLSearchParams(location.search).get('k');
@@ -668,12 +848,13 @@ function syncPause(){
 var tool='hand',hlMode='free',panes=[],activePane=null,undoStack=[],tb=null,nightOn=false,wordsCache={},sel=null;
 var PAL={hl:[[1,0.88,0.1],[0.45,0.9,0.4],[1,0.55,0.75],[0.45,0.75,1],[1,0.6,0.2]],
          pen:[[0.93,0.18,0.18],[0.2,0.4,0.95],[0.05,0.05,0.05],[0.1,0.65,0.3]],
-         text:[[0,0,0],[0.85,0.1,0.1],[0.15,0.35,0.9],[0.1,0.55,0.25]]};
-var OPT={hl:{c:0,w:14,min:4,max:40,step:1,alpha:0.35},pen:{c:0,w:3,min:0.5,max:12,step:0.5},text:{c:0,w:14,min:8,max:48,step:1}};
+         text:[[0,0,0],[0.85,0.1,0.1],[0.15,0.35,0.9],[0.1,0.55,0.25]],
+         laser:[[1,0.1,0.1],[1,0.55,0.1],[1,0.9,0.1],[0.2,0.9,0.3],[0.2,0.6,1],[0.9,0.3,1]]};
+var OPT={hl:{c:0,w:14,min:4,max:40,step:1,alpha:0.35},pen:{c:0,w:3,min:0.5,max:12,step:0.5},text:{c:0,w:14,min:8,max:48,step:1},laser:{c:0,w:6,min:3,max:16,step:1}};
 function rgb(c,a){return 'rgba('+Math.round(c[0]*255)+','+Math.round(c[1]*255)+','+Math.round(c[2]*255)+','+(a===undefined?1:a)+')';}
 function setTool(t){
  commitText();tool=t;
- ['hand','hl','pen','text','erase'].forEach(function(x){$('t-'+x).classList.toggle('on',x===t);});
+ ['hand','hl','pen','text','erase','laser'].forEach(function(x){$('t-'+x).classList.toggle('on',x===t);});
  panes.forEach(applyToolTo);buildOptions();
 }
 function buildOptions(){
@@ -785,7 +966,7 @@ function relayout(P,force){
  var ry=sc.scrollTop/Math.max(1,sc.scrollHeight);
  P.pages.forEach(function(pg,n){var sz=P.info.pages[n],h=Math.round(W*sz[1]/sz[0]);
   pg.el.style.width=W+'px';pg.el.style.height=h+'px';pg.el.dataset.pending='';
-  [pg.ov,pg.sr].forEach(function(c){c.width=W;c.height=h;});});
+  [pg.ov,pg.sr,pg.lz].forEach(function(c){c.width=W;c.height=h;});});
  sc.scrollTop=ry*sc.scrollHeight;schedLoad(P);drawSearch(P);
 }
 function refreshDocPage(doc,n){
@@ -832,8 +1013,9 @@ function buildPages(P){
   var h=Math.round(W*sz[1]/sz[0]),d=document.createElement('div');d.className='page';d.style.width=W+'px';d.style.height=h+'px';
   var img=document.createElement('img');img.draggable=false;d.appendChild(img);
   var sr=document.createElement('canvas');sr.className='sr';sr.width=W;sr.height=h;d.appendChild(sr);
+  var lz=document.createElement('canvas');lz.className='lz';lz.width=W;lz.height=h;d.appendChild(lz);
   var ov=document.createElement('canvas');ov.className='ov';ov.width=W;ov.height=h;d.appendChild(ov);
-  var pg={el:d,img:img,sr:sr,ov:ov,url:null,abort:null};
+  var pg={el:d,img:img,sr:sr,lz:lz,ov:ov,url:null,abort:null};
   attach(P,pg,n);P.pagesEl.appendChild(d);P.pages.push(pg);P.ver.push(0);
  });
  P.pgn.textContent='/ '+P.info.pages.length;
@@ -894,7 +1076,9 @@ function attach(P,pg,n){
   if(tool==='hand'||e.button!==0)return;
   e.preventDefault();activePane=P;
   if(tool==='text'){startText(P,pg,n,e);return;}
-  cv.setPointerCapture(e.pointerId);var p=pt(P,pg,e,n);
+  cv.setPointerCapture(e.pointerId);
+  if(tool==='laser'){laserDown(pg,e);return;}
+  var p=pt(P,pg,e,n);
   if(tool==='hl'&&hlMode==='text'){
    sel={P:P,pg:pg,n:n,ws:null,i0:-1,i1:-1,last:p,start:p,moved:false,rect:false};
    ensureWords(P,n).then(function(ws){if(!sel||sel.pg!==pg)return;sel.ws=ws;sel.rect=(ws.length===0);sel.i0=nearestWord(ws,sel.start);sel.i1=nearestWord(ws,sel.last);drawSel();});}
@@ -902,18 +1086,20 @@ function attach(P,pg,n){
   else if(tool==='erase'){eraseAt(P,n,p);}
  });
  cv.addEventListener('pointermove',function(e){
+  if(laserTr&&laserTr.pg===pg){laserMove(pg,e);return;}
   if(stroke&&stroke.pg===pg){stroke.pts.push(pt(P,pg,e,n));stroke.css.push([e.offsetX,e.offsetY]);drawStroke();}
   else if(sel&&sel.pg===pg){sel.last=pt(P,pg,e,n);
    if(Math.abs(sel.last[0]-sel.start[0])+Math.abs(sel.last[1]-sel.start[1])>3)sel.moved=true;
    if(sel.ws){if(!sel.rect)sel.i1=nearestWord(sel.ws,sel.last);drawSel();}}
  });
  cv.addEventListener('pointerup',function(){
+  if(laserUp(pg))return;
   if(sel&&sel.pg===pg){var q=sel;sel=null;var rs=(q.moved&&q.ws)?selRects(q):[];
    if(rs.length)commit(P,n,{type:'highlight',rects:rs,color:PAL.hl[OPT.hl.c]});else clearOv(pg.ov);return;}
   if(stroke&&stroke.pg===pg){var s=stroke;stroke=null;var o=s.kind==='hl'?OPT.hl:OPT.pen;
    commit(P,n,{type:'ink',strokes:[simplify(s.pts)],color:PAL[s.kind][o.c],width:o.w,opacity:s.kind==='hl'?o.alpha:1});}
  });
- cv.addEventListener('pointercancel',function(){stroke=null;sel=null;clearOv(cv);});
+ cv.addEventListener('pointercancel',function(){stroke=null;sel=null;laserUp(pg);clearOv(cv);});
 }
 function commit(P,n,body){
  body.doc=P.doc;body.page=n;setSaved('saving');
@@ -984,6 +1170,142 @@ function searchStep(d){
  P.hi=(P.hi+d+P.hits.length)%P.hits.length;showHit(P);
 }
 $('q').addEventListener('keydown',function(e){e.stopPropagation();if(e.key==='Enter'){searchStep(e.shiftKey?-1:1);}else if(e.key==='Escape'){this.value='';searchStep(1);this.blur();}});
+
+/* ================= calculator ================= */
+var CALC_ROWS=[
+ [['sin','sin('],['cos','cos('],['tan','tan('],['ln','ln('],['log','log(']],
+ [['asin','asin('],['acos','acos('],['atan','atan('],['\u221a','sqrt('],['x\u00b2','^2']],
+ [['\u03c0','pi'],['e','e'],['x^y','^'],['n!','!'],['%','%']],
+ [['(','('],[')',')'],['Del','BS'],['C','C'],['\u00f7','/']],
+ [['7','7'],['8','8'],['9','9'],['\u00d7','*'],['ans','ans']],
+ [['4','4'],['5','5'],['6','6'],['\u2212','-'],['\u00b1','NEG']],
+ [['1','1'],['2','2'],['3','3'],['+','+'],['1/x','INV']],
+ [['0','0',2],['.','.'],['=','EQ',2]]
+];
+var cDeg=true,cAns=0,cFresh=false,cHist=[];
+function calcNorm(s){return String(s).replace(/\u00d7/g,'*').replace(/\u00f7/g,'/').replace(/\u2212/g,'-').replace(/\u03c0/g,'pi').replace(/\u221a/g,'sqrt').replace(/\*\*/g,'^');}
+function calcEval(src,deg,ans){
+ var s=calcNorm(src),toks=[],re=/\s*(?:(\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)|([A-Za-z]+)|(.))/y,m;
+ re.lastIndex=0;
+ while(re.lastIndex<s.length){
+  m=re.exec(s);if(!m)break;
+  if(m[1]!==undefined)toks.push({t:'n',v:parseFloat(m[1])});
+  else if(m[2]!==undefined)toks.push({t:'i',v:m[2].toLowerCase()});
+  else if(m[3]!==undefined&&m[3].trim()!=='')toks.push({t:'o',v:m[3]});
+ }
+ if(!toks.length)throw new Error('empty');
+ var p=0,k=deg?Math.PI/180:1;
+ function fail(){throw new Error('syntax');}
+ function isOp(v){var t=toks[p];return !!t&&t.t==='o'&&t.v===v;}
+ function startsOperand(){var t=toks[p];return !!t&&(t.t==='n'||t.t==='i'||(t.t==='o'&&t.v==='('));}
+ function fact(v){if(v<0||v!==Math.floor(v)||v>170)fail();var r=1;for(var i=2;i<=v;i++)r*=i;return r;}
+ var CONST={pi:Math.PI,e:Math.E};
+ var FUNCS={sin:function(x){return Math.sin(x*k);},cos:function(x){return Math.cos(x*k);},tan:function(x){if(Math.abs(Math.cos(x*k))<1e-12)fail();return Math.tan(x*k);},
+  asin:function(x){return Math.asin(x)/k;},acos:function(x){return Math.acos(x)/k;},atan:function(x){return Math.atan(x)/k;},
+  sinh:Math.sinh,cosh:Math.cosh,tanh:Math.tanh,ln:Math.log,log:Math.log10,sqrt:Math.sqrt,cbrt:Math.cbrt,abs:Math.abs,exp:Math.exp,
+  floor:Math.floor,ceil:Math.ceil,round:Math.round,fact:fact};
+ function expr(){var v=term();while(isOp('+')||isOp('-')){var o=toks[p++].v,r=term();v=o==='+'?v+r:v-r;}return v;}
+ function term(){var v=unary();for(;;){if(isOp('*')||isOp('/')){var o=toks[p++].v,r=unary();v=o==='*'?v*r:v/r;}else if(startsOperand()){if(toks[p].t==='n'&&toks[p-1]&&toks[p-1].t==='n')fail();v=v*unary();}else break;}return v;}
+ function unary(){if(isOp('-')){p++;return -unary();}if(isOp('+')){p++;return unary();}return power();}
+ function power(){var b=postfix();if(isOp('^')){p++;return Math.pow(b,unary());}return b;}
+ function postfix(){var v=primary();for(;;){if(isOp('!')){p++;v=fact(v);}else if(isOp('%')){p++;v=v/100;}else break;}return v;}
+ function primary(){
+  var t=toks[p];if(!t)fail();
+  if(t.t==='n'){p++;return t.v;}
+  if(t.t==='o'&&t.v==='('){p++;var v=expr();if(!isOp(')'))fail();p++;return v;}
+  if(t.t==='i'){p++;
+   if(Object.prototype.hasOwnProperty.call(CONST,t.v))return CONST[t.v];
+   if(t.v==='ans')return ans;
+   if(!Object.prototype.hasOwnProperty.call(FUNCS,t.v))fail();
+   var a;if(isOp('(')){p++;a=expr();if(!isOp(')'))fail();p++;}else{a=power();}
+   return FUNCS[t.v](a);}
+  fail();
+ }
+ var r=expr();if(p!==toks.length)fail();return r;
+}
+function calcFmt(v){
+ if(!isFinite(v)||isNaN(v))return 'Error';
+ if(Math.abs(v)<1e-12)return '0';
+ return String(parseFloat(v.toPrecision(12)));
+}
+function calcInsert(text){
+ var el=$('cin'),a=el.selectionStart,b=el.selectionEnd;if(a==null){a=b=el.value.length;}
+ el.value=el.value.slice(0,a)+text+el.value.slice(b);el.selectionStart=el.selectionEnd=a+text.length;el.focus();
+}
+function calcKey(v){
+ var el=$('cin');
+ if(v==='C'){el.value='';$('cout').textContent='';cFresh=false;return;}
+ if(v==='BS'){el.value=el.value.slice(0,-1);return;}
+ if(v==='EQ'){calcRun();return;}
+ if(v==='NEG'){el.value=el.value.charAt(0)==='-'?el.value.slice(1):'-'+el.value;return;}
+ if(v==='INV'){var c=el.value.trim();if(c)el.value='1/('+c+')';return;}
+ if(cFresh){cFresh=false;if('+-*/^%!'.indexOf(v)>=0){el.value=calcFmt(cAns);}else{el.value='';}}
+ calcInsert(v);
+}
+function calcRun(){
+ var el=$('cin'),ex=el.value.trim();if(!ex)return;
+ var text,val=null;
+ try{val=calcEval(ex,cDeg,cAns);text=calcFmt(val);}catch(e){text='Error';val=null;}
+ var out=$('cout');out.textContent=text;out.style.color=(text==='Error')?'#f85149':'#3fb950';
+ if(val!==null&&text!=='Error'){cAns=val;cHist.unshift([ex,text]);cHist=cHist.slice(0,20);cFresh=true;renderCalcHist();}
+}
+function renderCalcHist(){
+ var h=$('chist');h.innerHTML='';
+ cHist.forEach(function(it){var d=document.createElement('div');d.textContent=it[0]+'  =  '+it[1];d.onclick=function(){$('cin').value=it[0];cFresh=false;$('cin').focus();};h.appendChild(d);});
+}
+function calcDeg(){cDeg=!cDeg;$('cdeg').textContent=cDeg?'DEG':'RAD';}
+function buildCalc(){
+ var pad=$('cpad');pad.innerHTML='';
+ CALC_ROWS.forEach(function(row){row.forEach(function(it){
+  var b=document.createElement('button');b.className='cb'+(it[1]==='EQ'?' eq':((/^[0-9.]$/.test(it[1]))?'':' op'));b.textContent=it[0];
+  if(it[2])b.style.gridColumn='span '+it[2];
+  b.onclick=function(){calcKey(it[1]);};pad.appendChild(b);});});
+ $('cin').addEventListener('keydown',function(e){e.stopPropagation();if(e.key==='Enter'){e.preventDefault();calcKey('EQ');}else if(e.key==='Escape'){calcKey('C');}else if(cFresh&&e.key.length===1){
+  if('+-*/^%!'.indexOf(e.key)>=0){this.value=calcFmt(cAns);}else if(!e.ctrlKey&&!e.altKey){this.value='';}cFresh=false;}});
+ $('chead').addEventListener('mousedown',function(e){
+  if(e.target.tagName==='BUTTON')return;e.preventDefault();
+  var c=$('calc'),r=c.getBoundingClientRect(),dx=e.clientX-r.left,dy=e.clientY-r.top;
+  dragH(function(ev){c.style.left=Math.max(0,Math.min(window.innerWidth-120,ev.clientX-dx))+'px';c.style.top=Math.max(0,Math.min(window.innerHeight-60,ev.clientY-dy))+'px';});
+ });
+}
+function toggleCalc(){var c=$('calc');c.style.display=c.style.display==='block'?'none':'block';if(c.style.display==='block')$('cin').focus();}
+buildCalc();
+
+/* ================= laser pointer (temporary, fades like OneNote) ================= */
+var LASER={trails:[],raf:0,life:2400},laserTr=null;
+function laserStart(){if(!LASER.raf)LASER.raf=requestAnimationFrame(laserFrame);}
+function laserFrame(){
+ LASER.raf=0;var now=performance.now(),pgs=[];
+ LASER.trails.forEach(function(t){
+  t.pts=t.pts.filter(function(q){return now-q[2]<LASER.life;});
+  if(pgs.indexOf(t.pg)<0)pgs.push(t.pg);});
+ LASER.trails=LASER.trails.filter(function(t){return t.pts.length||t.down;});
+ pgs.forEach(function(pg){clearOv(pg.lz);});
+ LASER.trails.forEach(function(t){
+  var c=t.pg.lz.getContext('2d'),col=PAL.laser[t.c],n=t.pts.length;
+  c.lineCap='round';c.lineJoin='round';
+  for(var i=1;i<n;i++){
+   var a=1-(now-t.pts[i][2])/LASER.life;a=Math.max(0,Math.min(1,a));
+   c.shadowColor=rgb(col,a);c.shadowBlur=14;c.strokeStyle=rgb(col,a);c.lineWidth=t.w*(0.35+0.65*a);
+   c.beginPath();c.moveTo(t.pts[i-1][0],t.pts[i-1][1]);c.lineTo(t.pts[i][0],t.pts[i][1]);c.stroke();
+   c.shadowBlur=0;c.strokeStyle='rgba(255,255,255,'+(0.55*a)+')';c.lineWidth=Math.max(1,t.w*0.3*a);c.stroke();
+  }
+  if(n&&t.down){var q=t.pts[n-1];c.shadowColor=rgb(col,1);c.shadowBlur=18;c.fillStyle=rgb(col,0.95);
+   c.beginPath();c.arc(q[0],q[1],t.w*0.9,0,6.2832);c.fill();c.shadowBlur=0;c.fillStyle='rgba(255,255,255,.9)';
+   c.beginPath();c.arc(q[0],q[1],t.w*0.35,0,6.2832);c.fill();}
+ });
+ if(LASER.trails.length)laserStart();
+}
+function laserDown(pg,e){
+ var r=pg.lz.getBoundingClientRect();
+ laserTr={pg:pg,pts:[[e.clientX-r.left,e.clientY-r.top,performance.now()]],c:OPT.laser.c,w:OPT.laser.w,down:true};
+ LASER.trails.push(laserTr);laserStart();
+}
+function laserMove(pg,e){
+ if(!laserTr||laserTr.pg!==pg)return false;
+ var r=pg.lz.getBoundingClientRect();laserTr.pts.push([e.clientX-r.left,e.clientY-r.top,performance.now()]);laserStart();return true;
+}
+function laserUp(pg){if(laserTr&&laserTr.pg===pg){laserTr.down=false;laserTr=null;laserStart();return true;}return false;}
 
 /* ================= keyboard / wheel ================= */
 document.addEventListener('keydown',function(e){
@@ -1868,6 +2190,150 @@ class Bar(tk.Canvas):
             self.create_rectangle(0, 0, w * self.frac, self.h, fill=self.color, outline="")
 
 
+# ----------------------------------------------------------------- calculator (Tk)
+CALC_ROWS = [
+    [("sin", "sin("), ("cos", "cos("), ("tan", "tan("), ("ln", "ln("), ("log", "log(")],
+    [("asin", "asin("), ("acos", "acos("), ("atan", "atan("), ("\u221a", "sqrt("), ("x\u00b2", "^2")],
+    [("\u03c0", "pi"), ("e", "e"), ("x^y", "^"), ("n!", "!"), ("%", "%")],
+    [("(", "("), (")", ")"), ("Del", "BS"), ("C", "C"), ("\u00f7", "/")],
+    [("7", "7"), ("8", "8"), ("9", "9"), ("\u00d7", "*"), ("ans", "ans")],
+    [("4", "4"), ("5", "5"), ("6", "6"), ("\u2212", "-"), ("\u00b1", "NEG")],
+    [("1", "1"), ("2", "2"), ("3", "3"), ("+", "+"), ("1/x", "INV")],
+    [("0", "0", 2), (".", "."), ("=", "EQ", 2)],
+]
+CALC_OPERATORS = ("+", "-", "*", "/", "^", "%", "!")
+
+
+class CalcPanel(tk.Frame):
+    """Scientific calculator. Type in the box (Enter = equals) or use the keys."""
+
+    def __init__(self, parent, bg=SURFACE, accent=ACC):
+        super().__init__(parent, bg=bg)
+        self.bg, self.accent = bg, accent
+        self.deg, self.ans, self.fresh, self.result = True, 0.0, False, ""
+        head = tk.Frame(self, bg=bg)
+        head.pack(fill="x")
+        tk.Label(head, text="CALCULATOR", bg=bg, fg=MUTED, font=(FONT, 9, "bold")).pack(side="left")
+        self.btn_deg = Btn(head, "DEG", self.toggle_deg, "secondary", size=8, padx=10, pady=3)
+        self.btn_deg.pack(side="right")
+        self.var = tk.StringVar()
+        self.entry = tk.Entry(self, textvariable=self.var, bg=SURFACE2, fg=TEXT, insertbackground=TEXT,
+                              relief="flat", font=(FONT, 15), justify="right", highlightthickness=1,
+                              highlightbackground=BORDER, highlightcolor=accent)
+        self.entry.pack(fill="x", ipady=8, pady=(8, 2))
+        self.entry.bind("<Return>", lambda e: self.press("EQ"))
+        self.entry.bind("<Escape>", lambda e: self.press("C"))
+        self.out = tk.Label(self, text="", bg=bg, fg=GOOD, font=(FONT, 18, "bold"), anchor="e")
+        self.out.pack(fill="x", pady=(0, 6))
+        pad = tk.Frame(self, bg=bg)
+        pad.pack(fill="x")
+        for c in range(5):
+            pad.columnconfigure(c, weight=1, uniform="ck")
+        for r, row in enumerate(CALC_ROWS):
+            c = 0
+            for item in row:
+                label, val = item[0], item[1]
+                span = item[2] if len(item) > 2 else 1
+                kind = "primary" if val == "EQ" else ("secondary" if val.isdigit() or val == "." else "secondary")
+                b = Btn(pad, label, lambda v=val: self.press(v), kind, size=10, padx=4, pady=6, radius=7)
+                b.grid(row=r, column=c, columnspan=span, sticky="nsew", padx=2, pady=2)
+                c += span
+        self.hist = make_listbox(self, height=3)
+        self.hist.pack(fill="x", pady=(8, 0))
+        self.hist.bind("<Double-Button-1>", lambda e: self.reuse())
+        self.history = []
+
+    def toggle_deg(self):
+        self.deg = not self.deg
+        self.btn_deg.set_text("DEG" if self.deg else "RAD")
+
+    def _insert(self, text):
+        cur = self.var.get()
+        try:
+            i = int(self.entry.index("insert"))
+        except Exception:
+            i = len(cur)
+        self.var.set(cur[:i] + text + cur[i:])
+        try:
+            self.entry.icursor(i + len(text))
+        except Exception:
+            pass
+
+    def press(self, val):
+        if val == "C":
+            self.var.set("")
+            self.out.config(text="")
+            self.result = ""
+            self.fresh = False
+            return
+        if val == "BS":
+            cur = self.var.get()
+            self.var.set(cur[:-1])
+            return
+        if val == "EQ":
+            return self.evaluate()
+        if val == "NEG":
+            cur = self.var.get()
+            self.var.set(cur[1:] if cur.startswith("-") else "-" + cur)
+            return
+        if val == "INV":
+            cur = self.var.get().strip()
+            if cur:
+                self.var.set("1/(" + cur + ")")
+            return
+        if self.fresh:                       # after "=": operators continue from the result, others start fresh
+            self.fresh = False
+            if val in CALC_OPERATORS:
+                self.var.set(calc_fmt(self.ans))
+                try:
+                    self.entry.icursor("end")
+                except Exception:
+                    pass
+            else:
+                self.var.set("")
+        self._insert(val)
+
+    def evaluate(self):
+        expr = self.var.get().strip()
+        if not expr:
+            return None
+        try:
+            v = calc_eval(expr, self.deg, self.ans)
+            text = calc_fmt(v)
+        except Exception:
+            text = "Error"
+            v = None
+        self.result = text
+        self.out.config(text=text, fg=GOOD if text != "Error" else DANGER)
+        if v is not None and text != "Error":
+            self.ans = v
+            self.history.insert(0, (expr, text))
+            self.history = self.history[:20]
+            self.hist.delete(0, "end")
+            for e, r in self.history:
+                self.hist.insert("end", f"  {e}  =  {r}")
+            self.fresh = True
+        return text
+
+    def reuse(self):
+        sel = self.hist.curselection()
+        if sel and sel[0] < len(self.history):
+            self.var.set(self.history[sel[0]][0])
+            self.fresh = False
+
+
+class CalcView(tk.Frame):
+    """Sidebar page with the calculator (handy during breaks)."""
+
+    def __init__(self, parent, app):
+        super().__init__(parent, bg=BG)
+        page_header(self, "Calculator", "Scientific calculator. It is also available inside Self Study and Lecture sessions.")
+        o, i = card(self, pad=18)
+        o.pack(anchor="nw")
+        self.panel = CalcPanel(i, bg=SURFACE, accent=ACC)
+        self.panel.pack()
+
+
 # ----------------------------------------------------------------- pages
 class SessionView(tk.Frame):
     """One page per mode ('self' or 'lecture'): timer, settings, source cards, doubts."""
@@ -2340,7 +2806,7 @@ class ProgressView(tk.Frame):
 
 # ----------------------------------------------------------------- application
 LOCK_ATTRS = ("l_ring", "l_msg", "l_entry", "l_lb", "l_count", "l_play", "l_vol", "lv_doubt", "l_prayer",
-              "l_extra", "v_ext")
+              "l_extra", "v_ext", "calc_box")
 
 
 class App:
@@ -2423,7 +2889,7 @@ class App:
         tk.Label(logo, text="Deep focus sessions", bg=SIDEBAR, fg=MUTED, font=(FONT, 9)).pack(anchor="w", pady=(2, 0))
 
         self.nav = {}
-        for key, label in (("self", "Self Study"), ("lecture", "Lecture"),
+        for key, label in (("self", "Self Study"), ("lecture", "Lecture"), ("calc", "Calculator"),
                            ("stopwatch", "Stopwatch"), ("progress", "Progress")):
             self._nav_item(side, key, label)
 
@@ -2448,8 +2914,9 @@ class App:
         self.views = {"self": SessionView(self.content, self, "self"),
                       "lecture": SessionView(self.content, self, "lecture")}
         self.sw_view = StopwatchView(self.content, self)
+        self.calc_view = CalcView(self.content, self)
         self.prog_view = ProgressView(self.content, self)
-        self.pages = {"self": self.views["self"], "lecture": self.views["lecture"],
+        self.pages = {"self": self.views["self"], "lecture": self.views["lecture"], "calc": self.calc_view,
                       "stopwatch": self.sw_view, "progress": self.prog_view}
         self.current_page = None
 
@@ -2883,6 +3350,26 @@ class App:
         self.sync_prayer_btn()
         self.beep()
 
+    def toggle_lock_calc(self):
+        """Calculator panel inside the lock screen (Self Study without a PDF)."""
+        if not self.lock:
+            return
+        box = self.__dict__.get("calc_box")
+        if box is not None:
+            try:
+                box.destroy()
+            except Exception:
+                pass
+            self.__dict__.pop("calc_box", None)
+            return
+        outer = tk.Frame(self.lock, bg=BORDER)
+        inner = tk.Frame(outer, bg=SURFACE, padx=14, pady=14)
+        inner.pack(padx=1, pady=1)
+        CalcPanel(inner, bg=SURFACE, accent=ACC if self.mode == "self" else VIOLET).pack()
+        outer.place(relx=0.985, rely=0.5, anchor="e")
+        outer.lift()
+        self.calc_box = outer
+
     def extend_session(self, minutes):
         """Add minutes to the running focus session (also while it is paused for prayer)."""
         try:
@@ -3175,6 +3662,7 @@ class App:
         if self.player_kind:
             Btn(bottom, "Retry player", self.retry_player, "secondary").pack(side="left", padx=(0, 12))
         self._prayer_btn(bottom).pack(side="left")
+        Btn(bottom, "Calculator", self.toggle_lock_calc, "secondary").pack(side="left", padx=(12, 0))
 
         erow = tk.Frame(box, bg=LOCK_BG)
         erow.pack(pady=(16, 0))

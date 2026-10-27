@@ -243,7 +243,7 @@ def default_settings():
     return {
         "goal": 4,
         "keys": {},
-        "self": {"study": 50, "break": 10, "cycles": 4, "audio": "", "volume": 70,
+        "self": {"study": 50, "break": 10, "cycles": 4, "audio": "", "audio_url": "", "volume": 70,
                  "pdfs": [], "pdf_state": {}, "pdf_night": True},
         "lecture": {"study": 50, "break": 10, "cycles": 2, "url": "", "queue": [], "done": [], "titles": {}, "pos": {},
                     "pdfs": [], "split": 55, "swap": False, "speed": 1.0},
@@ -396,6 +396,51 @@ class Audio:
 
 
 # ----------------------------------------------------------------- keyboard blocker (Windows)
+class YtAudio:
+    """Study audio taken from a YouTube link. The sound is played (hidden, looping) by the study-room
+    page; this object only keeps what it should be doing, same interface as Audio."""
+
+    def __init__(self):
+        self.vid = None
+        self.title = ""
+        self.playing = False
+        self.started = False
+        self.volume = 70
+        self.err = ""
+
+    loaded = property(lambda self: bool(self.vid))
+    path = property(lambda self: ("YouTube audio: " + (self.title or self.vid)) if self.vid else "")
+
+    def load(self, vid, title=""):
+        self.vid, self.title, self.err = vid, title, ""
+        self.playing = self.started = False
+
+    def clear(self):
+        self.vid, self.title, self.err = None, "", ""
+        self.playing = self.started = False
+
+    def start(self):
+        if self.vid:
+            self.playing = self.started = True
+
+    resume = start
+
+    def pause(self):
+        self.playing = False
+
+    def toggle(self):
+        self.pause() if self.playing else self.start()
+
+    def set_volume(self, v):
+        self.volume = int(v)
+
+    def keep_looping(self):
+        pass
+
+    def close(self):
+        self.playing = False
+
+
 class KeyBlocker:
     """Study ke time Win key, Alt+Tab, Alt+Esc, Alt+F4, Ctrl+Esc block karta hai.
     Ctrl+Alt+Del aur Ctrl+Shift+Esc Windows khud allow karta hai = emergency exit."""
@@ -553,8 +598,8 @@ button,select,input,textarea{font-family:inherit}
 .pgi{width:44px;background:var(--sur2);color:var(--text);border:1px solid var(--line);border-radius:7px;text-align:center;font-size:12px;padding:4px;outline:none;user-select:text}
 .pgn,.zl{font-size:12px;color:var(--mut)}
 .scroll{flex:1;overflow:auto;background:#1f2328;position:relative}
-.pages{display:flex;flex-direction:column;align-items:center;gap:12px;padding:14px 0}
-.page{position:relative;background:#fff;box-shadow:0 2px 14px rgba(0,0,0,.5);flex:0 0 auto}
+.pages{display:flex;flex-direction:column;align-items:flex-start;gap:12px;padding:14px 0}
+.page{position:relative;background:#fff;box-shadow:0 2px 14px rgba(0,0,0,.5);flex:0 0 auto;margin:0 auto}
 .page img{width:100%;height:100%;display:block;pointer-events:none;-webkit-user-drag:none}
 .page canvas{position:absolute;left:0;top:0;width:100%;height:100%}
 .page canvas.sr{pointer-events:none}
@@ -564,6 +609,7 @@ button,select,input,textarea{font-family:inherit}
 .pmsg{position:absolute;top:40px;left:0;right:0;text-align:center;color:var(--mut);font-size:14px;padding:0 20px;display:none}
 .tbox{position:absolute;z-index:10;background:rgba(255,255,255,.88);border:1px dashed #4f8cff;color:#000;resize:none;outline:none;font-family:Helvetica,Arial,sans-serif;line-height:1.2;padding:2px;overflow:hidden;user-select:text;-webkit-user-select:text}
 .page canvas.lz{pointer-events:none}
+#yaw{position:fixed;left:-420px;top:0;width:220px;height:220px;opacity:0;pointer-events:none;overflow:hidden}
 #calc{display:none;position:absolute;left:12px;top:60px;width:318px;z-index:120;background:var(--sur);border:1px solid var(--line);border-radius:14px;box-shadow:0 12px 40px rgba(0,0,0,.55)}
 #chead{display:flex;align-items:center;gap:8px;padding:10px 12px;cursor:move;border-bottom:1px solid var(--line)}
 #chead b{flex:1;font-size:11px;letter-spacing:1px;color:var(--mut);text-transform:uppercase}
@@ -665,6 +711,7 @@ button,select,input,textarea{font-family:inherit}
 </div>
 <div id="calc"><div id="chead"><b>Calculator</b><button class="cb" id="cdeg" style="padding:5px 10px" onclick="calcDeg()">DEG</button><button class="cb" style="padding:5px 10px" onclick="toggleCalc()">&times;</button></div>
  <div id="cbody"><input id="cin" autocomplete="off" placeholder="Type, or use the keys"><div id="cout"></div><div id="cpad"></div><div id="chist"></div></div></div>
+<div id="yaw"><div id="ya"></div></div>
 <div id="dragcover"></div><div id="toast"></div>
 <script>
 var K=new URLSearchParams(location.search).get('k');
@@ -820,13 +867,38 @@ function onState(e){var st=e.data;
   ended=true;vpaused=true;$('pp2').textContent='Replay';
   vshow((queue.length>1?'All '+queue.length+' lectures are finished.':'Lecture finished.')+'<br>The timer is still running. Add another link in the Doubts panel, or use the time for your doubts and notes.');}}
 function onError(e){vshow('This video cannot be played here (error '+e.data+').<br>The owner may have disabled embedding, or the link is wrong.<br>Try another video after this session.');}
+function ytApi(cb){
+ if(window.YT&&window.YT.Player){cb();return;}
+ (window._ytCbs=window._ytCbs||[]).push(cb);
+ if(window._ytLoading)return;window._ytLoading=true;
+ window.onYouTubeIframeAPIReady=function(){(window._ytCbs||[]).splice(0).forEach(function(f){try{f();}catch(e){}});};
+ var sc=document.createElement('script');sc.src='https://www.youtube.com/iframe_api';
+ sc.onerror=function(){window._ytLoading=false;if(hasVideo)vshow('Could not load YouTube. Please check your internet connection.');};
+ document.head.appendChild(sc);
+}
 function loadYT(){
- window.onYouTubeIframeAPIReady=function(){
+ ytApi(function(){
   curVid=S.video_id;
   player=new YT.Player('yt',{videoId:S.video_id,playerVars:{autoplay:1,controls:0,disablekb:1,fs:0,rel:0,modestbranding:1,playsinline:1,iv_load_policy:3,start:Math.floor(S.start||0)},
-   events:{onReady:onReady,onStateChange:onState,onError:onError}});};
- var sc=document.createElement('script');sc.src='https://www.youtube.com/iframe_api';
- sc.onerror=function(){vshow('Could not load YouTube. Please check your internet connection.');};document.head.appendChild(sc);
+   events:{onReady:onReady,onStateChange:onState,onError:onError}});});
+}
+/* ---- study audio from a YouTube link: plays hidden (sound only) and repeats ---- */
+var yaPlayer=null,yaReady=false;
+function initYtAudio(){
+ ytApi(function(){
+  yaPlayer=new YT.Player('ya',{videoId:S.yt_audio.id,width:220,height:220,playerVars:{autoplay:1,controls:0,disablekb:1,fs:0,rel:0,playsinline:1},
+   events:{onReady:function(){yaReady=true;applyYa();},
+    onStateChange:function(e){if(e.data===0&&S&&S.yt_audio&&S.yt_audio.playing){try{yaPlayer.seekTo(0,true);yaPlayer.playVideo();}catch(x){}}},
+    onError:function(e){api('/yterr',{code:e.data});}}});});
+}
+function applyYa(){
+ if(!yaReady||!S||!S.yt_audio||!S.yt_audio.id)return;var d=S.yt_audio;
+ try{
+  if(Math.abs(yaPlayer.getVolume()-d.volume)>1)yaPlayer.setVolume(d.volume);
+  var st=yaPlayer.getPlayerState();
+  if(d.playing&&st!==1&&st!==3)yaPlayer.playVideo();
+  else if(!d.playing&&(st===1||st===3))yaPlayer.pauseVideo();
+ }catch(e){}
 }
 setInterval(function(){
  if(!ready)return;
@@ -963,11 +1035,11 @@ function pageW(P){return Math.max(240,Math.round((P.scrollEl.clientWidth-36)*P.z
 function relayout(P,force){
  if(!P.info||!P.pages.length)return;var sc=P.scrollEl;if(sc.clientWidth<80)return;
  var W=pageW(P);if(!force&&P.pages[0].el.clientWidth===W)return;
- var ry=sc.scrollTop/Math.max(1,sc.scrollHeight);
+ var ry=sc.scrollTop/Math.max(1,sc.scrollHeight),rx=(sc.scrollLeft+sc.clientWidth/2)/Math.max(1,sc.scrollWidth);
  P.pages.forEach(function(pg,n){var sz=P.info.pages[n],h=Math.round(W*sz[1]/sz[0]);
   pg.el.style.width=W+'px';pg.el.style.height=h+'px';pg.el.dataset.pending='';
   [pg.ov,pg.sr,pg.lz].forEach(function(c){c.width=W;c.height=h;});});
- sc.scrollTop=ry*sc.scrollHeight;schedLoad(P);drawSearch(P);
+ sc.scrollTop=ry*sc.scrollHeight;sc.scrollLeft=Math.max(0,rx*sc.scrollWidth-sc.clientWidth/2);schedLoad(P);drawSearch(P);
 }
 function refreshDocPage(doc,n){
  panes.forEach(function(P){if(P.doc!==doc||!P.pages[n])return;P.ver[n]++;P.pages[n].el.dataset.pending='';reqPage(P,n);});
@@ -1338,7 +1410,7 @@ function syncQueue(){
  if(ended&&hasVideo){var i=qIdx();if(i>=0&&i<queue.length-1){ended=false;playQ(i+1,true);}}
 }
 function sync(s){
- S=s;syncPause();if(hasVideo)syncQueue();
+ S=s;syncPause();if(hasVideo)syncQueue();applyYa();
  if(s.pdf){var sv=$('saved');
   if(s.pdf.err){if(s.pdf.err!==lastPdfErr){lastPdfErr=s.pdf.err;toast('Could not save PDF edits (will keep retrying): '+s.pdf.err,9000);}
    sv.textContent='Not saved';sv.style.color='#f85149';sv.title=s.pdf.err;}
@@ -1371,6 +1443,7 @@ api('/state').then(function(s){
  applyLayout();
  if(hasVideo)loadYT();
  if(hasPdf)initPdf();
+ if(S.yt_audio&&S.yt_audio.id)initYtAudio();
  sync(S);
  setInterval(function(){api('/state').then(sync).catch(function(){});},500);
  setInterval(renderTop,250);renderTop();
@@ -1814,6 +1887,8 @@ class LectureServer:
                         a.q_doubts.put(body)
                     elif path == "/pos":
                         a.set_lec_pos(body.get("v"), body.get("t", 0) or 0)
+                    elif path == "/yterr":
+                        a.q_cmds.put(("yterr", body.get("code")))
                     elif path == "/vdone":
                         a.q_cmds.put(("lec", "vdone", body.get("v")))
                     elif path == "/queue_add":
@@ -1853,15 +1928,19 @@ class LectureServer:
         return f"http://127.0.0.1:{self.port}{path}?k={self.token}"
 
 
-def run_player(url):
+def run_player(url, aux=False):
     """Alag process: fullscreen, always-on-top lecture window (Edge WebView2)."""
     try:
         os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
             "--autoplay-policy=no-user-gesture-required --disable-web-security "
             "--disable-site-isolation-trials --disable-features=IsolateOrigins,site-per-process")
         import webview
-        webview.create_window("Study Lecture", url, fullscreen=True, on_top=True,
-                              background_color="#0b0d14", easy_drag=False, text_select=False)
+        if aux:       # sound-only helper: a tiny window outside the screen (the lock screen covers it anyway)
+            webview.create_window("StudyLock audio", url, width=240, height=240, x=-3000, y=-3000,
+                                  frameless=True, background_color="#0d1117", easy_drag=False)
+        else:
+            webview.create_window("Study Lecture", url, fullscreen=True, on_top=True,
+                                  background_color="#0b0d14", easy_drag=False, text_select=False)
         webview.start(gui="edgechromium" if IS_WIN else None)
     except Exception:
         import traceback
@@ -2413,7 +2492,7 @@ class SessionView(tk.Frame):
         ao.pack(fill="x", pady=(12, 0))
         row = tk.Frame(ai, bg=SURFACE)
         row.pack(fill="x")
-        self.audio_name = tk.StringVar(value="No file selected")
+        self.audio_name = tk.StringVar(value="No audio selected")
         tk.Label(row, textvariable=self.audio_name, bg=SURFACE, fg=TEXT, font=(FONT, 10),
                  anchor="w").pack(side="left", fill="x", expand=True)
         self.vol = tk.Scale(row, from_=0, to=100, orient="horizontal", showvalue=False, bg=SURFACE,
@@ -2425,6 +2504,16 @@ class SessionView(tk.Frame):
         self.btn_play = Btn(row, "Play", self.app.toggle_audio, "secondary")
         self.btn_play.pack(side="right", padx=6)
         Btn(row, "Choose file", self.app.pick_audio, "secondary").pack(side="right")
+        yrow = tk.Frame(ai, bg=SURFACE)
+        yrow.pack(fill="x", pady=(8, 0))
+        self.v_ayt = tk.StringVar()
+        ye = make_entry(yrow, self.v_ayt, accent=ACC)
+        ye.pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 8))
+        ye.bind("<Return>", lambda e: self.app.set_yt_audio())
+        Btn(yrow, "Use YouTube link", self.app.set_yt_audio, "secondary").pack(side="left", padx=(0, 6))
+        Btn(yrow, "Clear", self.app.clear_yt_audio, "secondary").pack(side="left")
+        self.lbl_audio = tk.Label(ai, text="", bg=SURFACE, fg=MUTED, font=(FONT, 9), anchor="w")
+        self.lbl_audio.pack(anchor="w", pady=(6, 0))
 
     def _build_pdf_card(self, right):
         title = "Study material (PDF, optional)" if self.mode == "self" else "PDF beside the video (optional)"
@@ -2432,7 +2521,7 @@ class SessionView(tk.Frame):
         po.pack(fill="x", pady=(12, 0))
         row = tk.Frame(pi, bg=SURFACE)
         row.pack(fill="x")
-        self.lb_pdf = make_listbox(row, height=2 if self.mode == "lecture" else 3)
+        self.lb_pdf = make_listbox(row, height=2)
         self.lb_pdf.pack(side="left", fill="x", expand=True)
         col = tk.Frame(row, bg=SURFACE)
         col.pack(side="left", padx=(10, 0))
@@ -2806,14 +2895,20 @@ class ProgressView(tk.Frame):
 
 # ----------------------------------------------------------------- application
 LOCK_ATTRS = ("l_ring", "l_msg", "l_entry", "l_lb", "l_count", "l_play", "l_vol", "lv_doubt", "l_prayer",
-              "l_extra", "v_ext", "calc_box")
+              "l_extra", "v_ext", "calc_box", "l_audio_lbl")
 
 
 class App:
+    @property
+    def audio(self):
+        """The active study-audio source: a YouTube link wins over a file."""
+        return self.yt_audio if self.yt_audio.loaded else self.file_audio
+
     def __init__(self, root):
         self.root = root
         self.data = load_data()
-        self.audio = Audio()
+        self.file_audio = Audio()
+        self.yt_audio = YtAudio()
         self.blocker = KeyBlocker()
 
         self.phase = "idle"       # idle | study | break | paused
@@ -2841,6 +2936,7 @@ class App:
         self.player_fail = 0
         self.lec_active = False
         self.pdf_notices = []
+        self.player_helper = False   # True: the web page runs off-screen only to play YouTube audio
         self.player_kind = None      # None | 'lecture' | 'pdf'
         self.pdf_list = []
         self.audio_was_playing = False
@@ -2860,9 +2956,14 @@ class App:
         self.build_ui()
 
         s = self.data["settings"]["self"]
-        self.audio.volume = s["volume"]
-        if s["audio"] and self.audio.load(s["audio"]):
-            self.views["self"].audio_name.set(os.path.basename(s["audio"]))
+        self.file_audio.volume = self.yt_audio.volume = s["volume"]
+        avid = parse_youtube(s.get("audio_url", ""))[0]
+        if avid:
+            self.yt_audio.load(avid, self.data["settings"]["lecture"]["titles"].get(avid, ""))
+            self.fetch_title(avid)
+        elif s["audio"]:
+            self.file_audio.load(s["audio"])
+        self.refresh_audio_label()
 
         self.refresh_doubts()
         self.refresh_pdf_list()
@@ -3002,12 +3103,59 @@ class App:
             filetypes=[("Audio files", "*.mp3 *.wav *.wma *.m4a"), ("All files", "*.*")])
         if not path:
             return
-        if self.audio.load(path):
-            self.views["self"].audio_name.set(os.path.basename(path))
-            self.data["settings"]["self"]["audio"] = path
+        if self.file_audio.load(path):
+            self.yt_audio.clear()
+            st = self.data["settings"]["self"]
+            st["audio"], st["audio_url"] = path, ""
             save_data(self.data)
+            self.refresh_audio_label()
+            self.sync_audio_buttons()
         else:
             messagebox.showerror(APP_NAME, "This file could not be loaded. Please try an MP3 or WAV file.")
+
+    def set_yt_audio(self):
+        v = self.views["self"]
+        url = v.v_ayt.get().strip()
+        vid, _ = parse_youtube(url)
+        if not vid:
+            v.lbl_audio.config(text="This does not look like a single YouTube video link.", fg=WARN)
+            return
+        self.file_audio.pause()
+        self.file_audio.close()
+        st = self.data["settings"]["self"]
+        st["audio"], st["audio_url"] = "", url
+        self.yt_audio.load(vid, self.data["settings"]["lecture"]["titles"].get(vid, ""))
+        self.fetch_title(vid)
+        v.v_ayt.set("")
+        save_data(self.data)
+        self.refresh_audio_label()
+        self.sync_audio_buttons()
+
+    def clear_yt_audio(self):
+        self.yt_audio.clear()
+        self.data["settings"]["self"]["audio_url"] = ""
+        save_data(self.data)
+        self.refresh_audio_label()
+        self.sync_audio_buttons()
+
+    def refresh_audio_label(self):
+        v = self.views["self"]
+        if self.yt_audio.loaded:
+            self.yt_audio.title = self.data["settings"]["lecture"]["titles"].get(self.yt_audio.vid, self.yt_audio.title)
+            v.audio_name.set(self.yt_audio.path)
+            hint = ("The video stays hidden. It plays during focus sessions and repeats until the session ends."
+                    if not self.yt_audio.err else self.yt_audio.err)
+            v.lbl_audio.config(text=hint, fg=MUTED if not self.yt_audio.err else WARN)
+        elif self.file_audio.loaded:
+            v.audio_name.set(os.path.basename(self.file_audio.path))
+            v.lbl_audio.config(text="Plays during focus sessions and repeats. Or paste a YouTube link below "
+                                    "to use its sound.", fg=MUTED)
+        else:
+            v.audio_name.set("No audio selected")
+            v.lbl_audio.config(text="Choose a file, or paste a YouTube link: only its sound plays, and it repeats.",
+                               fg=MUTED)
+        if self.lock and hasattr(self, "l_audio_lbl"):
+            self.l_audio_lbl.config(text=self.audio.path if self.audio.loaded else "No audio selected")
 
     def toggle_audio(self):
         if not self.audio.loaded:
@@ -3016,6 +3164,10 @@ class App:
             self.pick_audio()
             if not self.audio.loaded:
                 return
+        if self.audio is self.yt_audio and not (self.lock and self.player is not None):
+            messagebox.showinfo(APP_NAME, "YouTube audio plays during your focus sessions. "
+                                          "Press Start to hear it.")
+            return
         if self.audio.playing:
             self.audio.pause()
         else:
@@ -3023,7 +3175,8 @@ class App:
         self.sync_audio_buttons()
 
     def on_volume(self, v):
-        self.audio.set_volume(float(v))
+        self.file_audio.set_volume(float(v))
+        self.yt_audio.set_volume(float(v))
         self.data["settings"]["self"]["volume"] = int(float(v))
 
     def sync_audio_buttons(self):
@@ -3190,6 +3343,10 @@ class App:
                     self.sync_audio_buttons()
                 elif c[1] == "volume" and c[2] is not None:
                     self.on_volume(c[2])
+            elif isinstance(c, tuple) and c[0] == "yterr":
+                self.yt_audio.err = (f"YouTube could not play this video (error {c[1]}). "
+                                     "The owner may have blocked embedding - try another link.")
+                self.refresh_audio_label()
             elif isinstance(c, tuple) and c[0] == "lec":
                 self.lec_cmd(c[1], c[2])
             elif isinstance(c, tuple) and c[0] == "extend":
@@ -3221,6 +3378,7 @@ class App:
         study, brk, cyc = v.s_study.get(), v.s_break.get(), v.s_cycles.get()
         self.lec_active = False
         self.player_kind = None
+        self.player_helper = False
         self.pdf_list = self.pdf_paths(mode)
         extra = ""
         if mode == "lecture":
@@ -3245,10 +3403,15 @@ class App:
             if self.pdf_list:
                 extra += f"{len(self.pdf_list)} PDF file(s) will open beside the video (split screen).\n"
             extra += "\n"
-        elif self.pdf_list:
+        elif self.pdf_list or self.yt_audio.loaded:
             self.player_kind = "room"
-            extra = (f"{len(self.pdf_list)} PDF file(s) will open in a full-screen reader "
-                     "(scroll, highlight, draw). Edits are saved into the original files.\n\n")
+            self.player_helper = not self.pdf_list          # no PDF: the page only plays the sound, off-screen
+            if self.pdf_list:
+                extra = (f"{len(self.pdf_list)} PDF file(s) will open in a full-screen reader "
+                         "(scroll, highlight, draw). Edits are saved into the original files.\n")
+            if self.yt_audio.loaded:
+                extra += "Your YouTube audio will play in the background (no video) and repeat.\n"
+            extra += "\n"
         if not messagebox.askyesno(
                 "Start focus session",
                 f"Your screen will be locked for {study} minutes (strict mode: no exit before the timer ends).\n"
@@ -3258,6 +3421,7 @@ class App:
                 "Start now?"):
             self.lec_active = False
             self.player_kind = None
+            self.player_helper = False
             return
         s = self.data["settings"][mode]
         s.update(study=study, cycles=cyc, **{"break": brk})
@@ -3520,7 +3684,10 @@ class App:
                 "pdfs": [os.path.basename(p) for p in self.pdf_list],
                 "pdf": self.server.store.status() if self.server is not None else {},
                 "audio": {"loaded": bool(a.loaded and self.mode == "self"), "playing": bool(a.playing),
-                          "volume": int(a.volume)}}
+                          "volume": int(a.volume)},
+                "yt_audio": ({"id": self.yt_audio.vid, "playing": bool(self.yt_audio.playing),
+                              "volume": int(self.yt_audio.volume)}
+                             if (self.mode == "self" and self.yt_audio.loaded) else {"id": None})}
 
     def launch_player(self):
         if self.server is None:
@@ -3529,6 +3696,8 @@ class App:
         if not getattr(sys, "frozen", False):
             cmd.append(os.path.abspath(__file__))
         cmd += ["--player", self.server.url("/")]
+        if self.player_helper:
+            cmd.append("--aux")
         self.player_started = time.time()
         try:
             self.player = subprocess.Popen(cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -3576,6 +3745,8 @@ class App:
             elif self.lock and hasattr(self, "l_msg"):
                 self.l_msg.config(text="The player could not start (Edge WebView2 missing?). "
                                        f"Press Retry. Log: {PLAYER_LOG}")
+            elif self.lock and self.player_helper and hasattr(self, "l_audio_lbl"):
+                self.l_audio_lbl.config(text="YouTube audio could not start (Edge WebView2 missing?). Press Retry.")
         return self.player is not None
 
     # ---------- lock screen
@@ -3632,7 +3803,7 @@ class App:
                  font=(FONT, 13, "bold")).pack(pady=(0, 10))
         self.l_ring = Ring(box, size=300, thick=14, bg=LOCK_BG, color=accent)
         self.l_ring.pack()
-        if self.player_kind:
+        if self.player_kind and not self.player_helper:
             msg = "Opening your study room\u2026 (2\u20135 seconds)"
         else:
             msg = "Stay focused. Write doubts below and clear them in your break."
@@ -3657,8 +3828,9 @@ class App:
         if self.mode == "self":
             arow = self._lock_audio_row(bottom, LOCK_BG)
             arow.pack(side="left", padx=(0, 20))
-            name = os.path.basename(self.audio.path) if self.audio.loaded else "No audio selected"
-            tk.Label(bottom, text=name, bg=LOCK_BG, fg=MUTED, font=(FONT, 10)).pack(side="left", padx=(0, 20))
+            name = self.audio.path if self.audio.loaded else "No audio selected"
+            self.l_audio_lbl = tk.Label(bottom, text=name[:60], bg=LOCK_BG, fg=MUTED, font=(FONT, 10))
+            self.l_audio_lbl.pack(side="left", padx=(0, 20))
         if self.player_kind:
             Btn(bottom, "Retry player", self.retry_player, "secondary").pack(side="left", padx=(0, 12))
         self._prayer_btn(bottom).pack(side="left")
@@ -3693,7 +3865,8 @@ class App:
 
     # ---------- main loop
     def maintain_lock(self, now, rem, paused):
-        owns = self.lecture_tick(now) if self.player_kind else False
+        alive = self.lecture_tick(now) if self.player_kind else False
+        owns = alive and not self.player_helper
         if not self.lock:
             return
         frac = 1 - rem / max(1, self.phase_total)
@@ -3719,6 +3892,7 @@ class App:
         if self.lec_list_dirty:
             self.lec_list_dirty = False
             self.views["lecture"].refresh_lec_list()
+            self.refresh_audio_label()
 
         if self.phase == "study":
             self.add_study(d)
@@ -3751,7 +3925,8 @@ class App:
         self.stop_player()
         self.flush_pdf_notices()
         self.blocker.stop()
-        self.audio.close()
+        self.file_audio.close()
+        self.yt_audio.close()
         save_data(self.data)
         self.root.destroy()
 
@@ -3763,7 +3938,7 @@ def main():
         except Exception:
             pass
     if "--player" in sys.argv:
-        run_player(sys.argv[sys.argv.index("--player") + 1])
+        run_player(sys.argv[sys.argv.index("--player") + 1], aux="--aux" in sys.argv)
         return
     root = tk.Tk()
     App(root)

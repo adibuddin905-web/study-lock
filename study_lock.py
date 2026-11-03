@@ -15,7 +15,7 @@ Needs Python 3.9+ (Windows). The study room uses 'pywebview' (Edge WebView2) and
 (PDF engine); the GitHub build installs both for you.
 Run:  pythonw study_lock.py
 """
-import sys, os, json, time, ctypes, re, queue, secrets, threading, subprocess, collections, math
+import sys, os, json, time, ctypes, re, queue, secrets, threading, subprocess, collections, math, base64, tempfile
 import http.server
 import urllib.parse
 import urllib.request
@@ -576,7 +576,7 @@ button,select,input,textarea{font-family:inherit}
 #vrow .b.acc{background:var(--accent)}
 .msg{display:none;position:absolute;z-index:40;top:50%;left:50%;transform:translate(-50%,-50%);background:rgba(22,27,34,.97);border:1px solid var(--line);padding:22px 28px;border-radius:14px;max-width:80%;line-height:1.6;font-size:16px;text-align:center}
 /* ---- pdf group ---- */
-#pdfgroup{display:none;flex-direction:column;min-width:0;min-height:0;background:var(--bg)}
+#pdfgroup{display:none;flex-direction:column;min-width:0;min-height:0;background:var(--bg);position:relative}
 #ptools{flex:0 0 auto;background:var(--sur);border-bottom:1px solid var(--line);padding:8px 10px;display:flex;flex-wrap:wrap;gap:6px;align-items:center}
 .tool{border:0;background:var(--sur2);color:var(--text);font-size:12px;font-weight:700;padding:7px 11px;border-radius:8px;cursor:pointer;white-space:nowrap}
 .tool:hover{filter:brightness(1.25)}
@@ -609,6 +609,26 @@ button,select,input,textarea{font-family:inherit}
 .pmsg{position:absolute;top:40px;left:0;right:0;text-align:center;color:var(--mut);font-size:14px;padding:0 20px;display:none}
 .tbox{position:absolute;z-index:10;background:rgba(255,255,255,.88);border:1px dashed #4f8cff;color:#000;resize:none;outline:none;font-family:Helvetica,Arial,sans-serif;line-height:1.2;padding:2px;overflow:hidden;user-select:text;-webkit-user-select:text}
 .page canvas.lz{pointer-events:none}
+#ftools{flex:1 1 100%;display:none;flex-wrap:wrap;gap:6px;align-items:center;padding-top:8px;border-top:1px solid var(--line);margin-top:2px}
+#fnt{background:var(--sur2);color:var(--text);border:1px solid var(--line);border-radius:7px;font-size:13px;padding:5px;max-width:210px}
+#fsz{width:56px;background:var(--sur2);color:var(--text);border:1px solid var(--line);border-radius:7px;text-align:center;font-size:13px;padding:5px;outline:none}
+#fcol,#fhcol{width:30px;height:26px;padding:0;border:1px solid var(--line);border-radius:6px;background:var(--sur2);cursor:pointer}
+#fsw,#fhsw{display:flex;gap:5px;align-items:center}
+.flbl{font-size:11px;color:var(--mut)}
+.flbl2{font-size:11px;color:var(--mut);margin-left:auto}
+.pop{display:none;position:absolute;left:10px;top:52px;width:320px;z-index:90;background:var(--sur);border:1px solid var(--line);border-radius:12px;padding:14px;box-shadow:0 12px 40px rgba(0,0,0,.55)}
+.pop .prw{display:flex;gap:6px;align-items:center;margin-bottom:8px}
+.pop input[type=number],.pop select{background:var(--sur2);color:var(--text);border:1px solid var(--line);border-radius:7px;font-size:13px;padding:6px;min-width:0;flex:1;outline:none}
+.pop .hint{font-size:11px;color:var(--mut);margin-top:8px;line-height:1.5}
+.selbox{position:absolute;border:1.5px solid var(--accent);box-shadow:0 0 0 1px rgba(255,255,255,.55);cursor:move;z-index:8}
+.sh{position:absolute;width:12px;height:12px;background:#fff;border:2px solid var(--accent);border-radius:3px}
+.sh-nw{left:-7px;top:-7px;cursor:nwse-resize}.sh-ne{right:-7px;top:-7px;cursor:nesw-resize}
+.sh-sw{left:-7px;bottom:-7px;cursor:nesw-resize}.sh-se{right:-7px;bottom:-7px;cursor:nwse-resize}
+.sh-e{right:-7px;top:50%;margin-top:-6px;cursor:ew-resize}
+.phr{position:absolute;top:0;right:-6px;width:12px;height:100%;cursor:ew-resize;background:rgba(79,140,255,.3);z-index:6}
+.phb{position:absolute;left:0;bottom:-6px;height:12px;width:100%;cursor:ns-resize;background:rgba(79,140,255,.3);z-index:6}
+.phc{position:absolute;right:-10px;bottom:-10px;width:22px;height:22px;cursor:nwse-resize;background:var(--accent);border-radius:5px;z-index:7}
+#ptip{display:none;position:fixed;z-index:300;background:#1c2128;border:1px solid var(--line);color:var(--text);padding:5px 9px;border-radius:7px;font-size:12px;pointer-events:none}
 #yaw{position:fixed;left:-420px;top:0;width:220px;height:220px;opacity:0;pointer-events:none;overflow:hidden}
 #calc{display:none;position:absolute;left:12px;top:60px;width:318px;z-index:120;background:var(--sur);border:1px solid var(--line);border-radius:14px;box-shadow:0 12px 40px rgba(0,0,0,.55)}
 #chead{display:flex;align-items:center;gap:8px;padding:10px 12px;cursor:move;border-bottom:1px solid var(--line)}
@@ -684,6 +704,7 @@ button,select,input,textarea{font-family:inherit}
     <button class="tool" id="t-text" onclick="setTool('text')">Text</button>
     <button class="tool" id="t-erase" onclick="setTool('erase')">Eraser</button>
     <button class="tool" id="t-laser" onclick="setTool('laser')" title="Temporary laser pointer: hold the mouse button and move; the trail fades away">Laser</button>
+    <button class="tool" id="t-psize" onclick="setTool('psize')" title="Drag the right edge, bottom edge or corner of a page to change its size">Page size</button>
     <span id="sw"></span>
     <span id="hlmode" style="display:none"><button class="tool on" id="hm-free" onclick="setHlMode('free')" title="Draw freely like a marker">Free</button> <button class="tool" id="hm-text" onclick="setHlMode('text')" title="Drag over text: highlights whole words, line by line">Text</button></span>
     <input type="range" id="thick" style="display:none"><span id="thv"></span>
@@ -691,10 +712,39 @@ button,select,input,textarea{font-family:inherit}
     <button class="tool" onclick="undo()">Undo</button>
     <button class="tool" id="nightb" onclick="toggleNight()">Night</button>
     <button class="tool" id="addpane" onclick="addPane()">+ PDF pane</button>
+    <button class="tool" onclick="togglePop('pgpop')" title="Insert blank pages, set a page size, delete a page">Pages</button>
+    <button class="tool" onclick="togglePop('impop')" title="Insert an image from a file or the clipboard">Image</button>
     <span class="vsep"></span>
     <input id="q" placeholder="Search (Ctrl+F)"><button class="tool" onclick="searchStep(-1)">&lsaquo;</button><button class="tool" onclick="searchStep(1)">&rsaquo;</button><span id="qc"></span>
     <span class="sp"></span>
     <span id="saved">Saved</span><button class="tool" onclick="savePdf()">Save</button>
+   </div>
+   <div id="ftools" style="display:none">
+    <select id="fnt" onchange="setFmt('font',this.value)" title="Font (all fonts installed on this computer)"></select>
+    <button class="tool" onclick="stepSize(-1)" title="Smaller">A&minus;</button><input id="fsz" type="number" min="6" max="200" step="1"><button class="tool" onclick="stepSize(1)" title="Larger">A+</button>
+    <button class="tool" id="f-b" onclick="toggleFmt('b')" title="Bold"><b>B</b></button><button class="tool" id="f-i" onclick="toggleFmt('i')" title="Italic"><i>I</i></button><button class="tool" id="f-u" onclick="toggleFmt('u')" title="Underline"><u>U</u></button>
+    <span class="vsep"></span><span class="flbl">Colour</span><span id="fsw"></span><input type="color" id="fcol" title="Any text colour">
+    <span class="vsep"></span><button class="tool" id="f-hl" onclick="toggleFmt('hl')" title="Highlight the text">Highlight</button><span id="fhsw"></span><input type="color" id="fhcol" title="Any highlight colour">
+    <span class="flbl2">Click a text with the Select or Text tool to edit it again. Double-click to change its words.</span>
+   </div>
+   <div class="pop" id="pgpop">
+    <div class="lbl">Insert blank page</div>
+    <div class="prw"><select id="pg-preset" onchange="presetChange()"><option value="custom">Custom size</option><option value="same">Same as current page</option><option value="a4">A4</option><option value="a3">A3</option><option value="a5">A5</option><option value="letter">Letter</option><option value="legal">Legal</option></select></div>
+    <div class="prw"><input id="pg-w" type="number" step="any" min="0" oninput="var v=fromU(this.value);if(!isNaN(v)){insW=v;$('pg-preset').value='custom';}"><span>&times;</span><input id="pg-h" type="number" step="any" min="0" oninput="var v=fromU(this.value);if(!isNaN(v)){insH=v;$('pg-preset').value='custom';}">
+     <select id="pg-unit" onchange="refreshPageFields()"><option value="pt">pt</option><option value="mm">mm</option><option value="cm">cm</option><option value="in">in</option></select><button class="tool" onclick="swapWH()" title="Swap width and height">&#8644;</button></div>
+    <div class="prw"><select id="pg-where"><option value="after">After current page</option><option value="before">Before current page</option><option value="end">At the end</option><option value="start">At the start</option></select><input id="pg-count" type="number" min="1" max="50" value="1" style="width:54px"><span>page(s)</span></div>
+    <button class="b acc" style="width:100%" onclick="insertBlank()">Insert blank page</button>
+    <div class="lbl" style="margin-top:14px">Size of page <span id="pg-cur">1</span></div>
+    <div class="prw"><input id="cp-w" type="number" step="any" min="0"><span>&times;</span><input id="cp-h" type="number" step="any" min="0"><span id="cp-unit">pt</span></div>
+    <div class="prw"><button class="b" onclick="applyPageSize()">Apply size</button><button class="b" onclick="setTool('psize');togglePop('pgpop')" title="Then drag the page edges">Resize with mouse</button></div>
+    <button class="b warn" id="pg-del" style="width:100%;margin-top:6px" onclick="deletePage()">Delete page</button>
+   </div>
+   <div class="pop" id="impop">
+    <div class="lbl">Insert image</div>
+    <button class="b acc" style="width:100%" onclick="$('imfile').click()">Browse for an image...</button>
+    <input type="file" id="imfile" accept="image/*" style="display:none">
+    <div class="hint">Or copy an image from anywhere and press <b>Ctrl+V</b> to paste it into the page.</div>
+    <div class="hint">Drag the image to move it. Drag a corner to resize it (the proportions stay locked). Click it later with the Select tool to move or resize it again; press Delete to remove it.</div>
    </div>
    <div id="prow"></div>
   </div>
@@ -712,6 +762,7 @@ button,select,input,textarea{font-family:inherit}
 <div id="calc"><div id="chead"><b>Calculator</b><button class="cb" id="cdeg" style="padding:5px 10px" onclick="calcDeg()">DEG</button><button class="cb" style="padding:5px 10px" onclick="toggleCalc()">&times;</button></div>
  <div id="cbody"><input id="cin" autocomplete="off" placeholder="Type, or use the keys"><div id="cout"></div><div id="cpad"></div><div id="chist"></div></div></div>
 <div id="yaw"><div id="ya"></div></div>
+<div id="ptip"></div>
 <div id="dragcover"></div><div id="toast"></div>
 <script>
 var K=new URLSearchParams(location.search).get('k');
@@ -917,17 +968,17 @@ function syncPause(){
 }
 
 /* ================= PDF reader: tools ================= */
-var tool='hand',hlMode='free',panes=[],activePane=null,undoStack=[],tb=null,nightOn=false,wordsCache={},sel=null;
+var tool='hand',hlMode='free',panes=[],activePane=null,undoStack=[],nightOn=false,wordsCache={},sel=null;
 var PAL={hl:[[1,0.88,0.1],[0.45,0.9,0.4],[1,0.55,0.75],[0.45,0.75,1],[1,0.6,0.2]],
          pen:[[0.93,0.18,0.18],[0.2,0.4,0.95],[0.05,0.05,0.05],[0.1,0.65,0.3]],
-         text:[[0,0,0],[0.85,0.1,0.1],[0.15,0.35,0.9],[0.1,0.55,0.25]],
          laser:[[1,0.1,0.1],[1,0.55,0.1],[1,0.9,0.1],[0.2,0.9,0.3],[0.2,0.6,1],[0.9,0.3,1]]};
-var OPT={hl:{c:0,w:14,min:4,max:40,step:1,alpha:0.35},pen:{c:0,w:3,min:0.5,max:12,step:0.5},text:{c:0,w:14,min:8,max:48,step:1},laser:{c:0,w:6,min:3,max:16,step:1}};
+var OPT={hl:{c:0,w:14,min:4,max:40,step:1,alpha:0.35},pen:{c:0,w:3,min:0.5,max:12,step:0.5},laser:{c:0,w:6,min:3,max:16,step:1}};
 function rgb(c,a){return 'rgba('+Math.round(c[0]*255)+','+Math.round(c[1]*255)+','+Math.round(c[2]*255)+','+(a===undefined?1:a)+')';}
 function setTool(t){
  commitText();tool=t;
- ['hand','hl','pen','text','erase','laser'].forEach(function(x){$('t-'+x).classList.toggle('on',x===t);});
- panes.forEach(applyToolTo);buildOptions();
+ if(t!=='hand'&&t!=='text')clearSel();
+ ['hand','hl','pen','text','erase','laser','psize'].forEach(function(x){$('t-'+x).classList.toggle('on',x===t);});
+ panes.forEach(applyToolTo);buildOptions();updateFmtVisibility();
 }
 function buildOptions(){
  var sw=$('sw');sw.innerHTML='';var th=$('thick'),tv=$('thv');
@@ -977,7 +1028,13 @@ function drawSel(){
  c.clearRect(0,0,cv.width,cv.height);c.fillStyle=rgb(PAL.hl[OPT.hl.c],0.4);
  selRects(sel).forEach(function(r){c.fillRect(r[0]*k,r[1]*k,(r[2]-r[0])*k,(r[3]-r[1])*k);});
 }
-function applyToolTo(P){P.pages.forEach(function(pg){var c=pg.ov;c.style.pointerEvents=(tool==='hand')?'none':'auto';c.style.cursor=tool==='erase'?'cell':(tool==='text'?'text':'crosshair');});}
+function applyToolTo(P){
+ P.pages.forEach(function(pg){var c=pg.ov;
+  c.style.pointerEvents=(tool==='psize')?'none':'auto';
+  c.style.touchAction=(tool==='hand'||tool==='psize')?'auto':'none';
+  c.style.cursor=tool==='erase'?'cell':(tool==='text'?'text':((tool==='hand'||tool==='psize')?'default':'crosshair'));});
+ if(tool==='psize')addPsize(P);else removePsize(P);
+}
 function toggleNight(){nightOn=!nightOn;panes.forEach(function(P){P.pagesEl.classList.toggle('night',nightOn);});$('nightb').classList.toggle('on',nightOn);}
 function setSaved(state,err){var s=$('saved');
  if(state==='saving'){s.textContent='Saving...';s.style.color='#d29922';}
@@ -1028,6 +1085,7 @@ function updateVisible(P){
  for(var n=0;n<P.pages.length;n++){var pg=P.pages[n],d=pg.el,t=d.offsetTop,b=t+d.offsetHeight;
   if(b>=lo&&t<=hi)reqPage(P,n);else unloadPage(pg);
   if(t<=mid)curP=n;}
+ P.cur=curP;
  if(document.activeElement!==P.pgi)P.pgi.value=String(curP+1);
 }
 function schedLoad(P){clearTimeout(P.lt);P.lt=setTimeout(function(){updateVisible(P);},120);}
@@ -1040,6 +1098,7 @@ function relayout(P,force){
   pg.el.style.width=W+'px';pg.el.style.height=h+'px';pg.el.dataset.pending='';
   [pg.ov,pg.sr,pg.lz].forEach(function(c){c.width=W;c.height=h;});});
  sc.scrollTop=ry*sc.scrollHeight;sc.scrollLeft=Math.max(0,rx*sc.scrollWidth-sc.clientWidth/2);schedLoad(P);drawSearch(P);
+ if(osel&&osel.P===P)positionSel();
 }
 function refreshDocPage(doc,n){
  panes.forEach(function(P){if(P.doc!==doc||!P.pages[n])return;P.ver[n]++;P.pages[n].el.dataset.pending='';reqPage(P,n);});
@@ -1069,13 +1128,16 @@ function zoomBy(P,f){P.zoom=Math.max(0.4,Math.min(4,P.zoom*f));P.zl.textContent=
 function openDoc(P,i){
  if(P.info)P.scrollPos[P.doc]=P.scrollEl.scrollTop;
  P.doc=i;P.dsel.value=i;P.info=null;P.hits=[];P.hi=-1;
+ if(osel&&osel.P===P)clearSel();
  P.pages.forEach(unloadPage);P.pages=[];P.ver=[];P.pagesEl.innerHTML='';
  showMsg(P,'Loading '+S.pdfs[i]+' ...');
  api('/pdfinfo/'+i).then(function(info){
   if(P.doc!==i||P.dead)return;
   if(info.error){showMsg(P,'Could not open this PDF: '+info.error);return;}
   P.info=info;P.msgEl.style.display='none';buildPages(P);
-  P.scrollEl.scrollTop=P.scrollPos[i]||0;updateVisible(P);
+  if(P.gotoPage!=null&&P.pages.length){var gp=Math.max(0,Math.min(P.pages.length-1,P.gotoPage));P.scrollEl.scrollTop=P.pages[gp].el.offsetTop-10;P.gotoPage=null;}
+  else P.scrollEl.scrollTop=P.scrollPos[i]||0;
+  updateVisible(P);
  }).catch(function(){showMsg(P,'Could not load this PDF.');});
 }
 function showMsg(P,t){P.msgEl.textContent=t;P.msgEl.style.display='block';}
@@ -1123,7 +1185,7 @@ function closePane(P){
  if(activePane===P)activePane=panes[0];layoutPanes();
 }
 function initPdf(){
- var P=makePane(0);P.w=1;panes.push(P);layoutPanes();setTool('hand');openDoc(P,0);
+ var P=makePane(0);P.w=1;panes.push(P);layoutPanes();buildFmtUI();loadFonts();setTool('hand');openDoc(P,0);
  if(S.pdfs.length<2)$('addpane').title='Open a second view of the PDF';
 }
 
@@ -1145,9 +1207,12 @@ function drawStroke(){
 function attach(P,pg,n){
  var cv=pg.ov;
  cv.addEventListener('pointerdown',function(e){
-  if(tool==='hand'||e.button!==0)return;
-  e.preventDefault();activePane=P;
-  if(tool==='text'){startText(P,pg,n,e);return;}
+  if(e.button!==0)return;
+  activePane=P;
+  if(tool==='hand'){handSelect(P,pg,n,e);return;}
+  if(tool==='psize')return;
+  e.preventDefault();
+  if(tool==='text'){textPointer(P,pg,n,e);return;}
   cv.setPointerCapture(e.pointerId);
   if(tool==='laser'){laserDown(pg,e);return;}
   var p=pt(P,pg,e,n);
@@ -1193,25 +1258,335 @@ function undo(){
  var u=undoStack.pop();if(!u)return;setSaved('saving');
  api('/annot_del',{doc:u.doc,page:u.page,xref:u.xref}).then(function(r){if(r.err)setSaved('err',r.err);refreshDocPage(u.doc,u.page);});
 }
+/* ================= pages (blank pages, page size), images, formatted text ================= */
+var U2PT={pt:1,mm:72/25.4,cm:72/2.54,'in':72},PRESETS={a4:[595.28,841.89],a3:[841.89,1190.55],a5:[419.53,595.28],letter:[612,792],legal:[612,1008]};
+var insW=595.28,insH=841.89,delArm=0,osel=null,ed=null,FONTS=[];
+var FMT={font:'Arial',size:16,b:false,i:false,u:false,color:'#000000',hl:false,hlc:'#ffe14d'};
+function unitNow(){return $('pg-unit').value;}
+function toU(p){var u=unitNow(),v=p/U2PT[u];return u==='pt'?String(Math.round(v)):String(Math.round(v*100)/100);}
+function fromU(t){var v=parseFloat(t);return isFinite(v)?v*U2PT[unitNow()]:NaN;}
+function curPageIdx(P){var c=(P&&P.cur)||0,n=(P&&P.pages.length)||1;return Math.max(0,Math.min(n-1,c));}
+function showInsertSize(){$('pg-w').value=toU(insW);$('pg-h').value=toU(insH);}
+function refreshPageFields(){
+ var P=activePane||panes[0];if(!P||!P.info)return;
+ var n=curPageIdx(P),sz=P.info.pages[n];
+ $('pg-cur').textContent=String(n+1);$('cp-w').value=toU(sz[0]);$('cp-h').value=toU(sz[1]);$('cp-unit').textContent=unitNow();showInsertSize();
+}
+function presetChange(){
+ var v=$('pg-preset').value;if(v==='custom')return;
+ if(v==='same'){var P=activePane||panes[0];if(P&&P.info){var sz=P.info.pages[curPageIdx(P)];insW=sz[0];insH=sz[1];}}
+ else{insW=PRESETS[v][0];insH=PRESETS[v][1];}
+ showInsertSize();
+}
+function swapWH(){var t=insW;insW=insH;insH=t;showInsertSize();$('pg-preset').value='custom';}
+function togglePop(id){
+ ['pgpop','impop'].forEach(function(x){var e=$(x);e.style.display=(x===id&&e.style.display!=='block')?'block':'none';});
+ if(id==='pgpop'&&$('pgpop').style.display==='block'){delArm=0;$('pg-del').textContent='Delete page';refreshPageFields();}
+}
+function sizeOk(w,h){return w>=36&&w<=14400&&h>=36&&h<=14400;}
+function reloadDoc(doc,gotoPage){
+ undoStack=undoStack.filter(function(u){return u.doc!==doc;});wordsCache={};clearSel();
+ panes.forEach(function(P){if(P.doc===doc){P.gotoPage=gotoPage;openDoc(P,doc);}});
+}
+function insertBlank(){
+ var P=activePane||panes[0];if(!P||!P.info)return;
+ if(!sizeOk(insW,insH)){toast('Width and height must be between 0.5 and 200 inches (36 to 14400 points).',5000);return;}
+ var cur=curPageIdx(P),w=$('pg-where').value,at=w==='after'?cur+1:(w==='before'?cur:(w==='start'?0:-1));
+ var count=Math.max(1,Math.min(50,parseInt($('pg-count').value,10)||1));
+ setSaved('saving');
+ api('/page_insert',{doc:P.doc,at:at,width:insW,height:insH,count:count}).then(function(r){
+  if(r.error){toast(r.error,6000);return;}
+  togglePop('pgpop');reloadDoc(P.doc,r.index);toast(count+' blank page'+(count>1?'s':'')+' added',2500);
+ }).catch(function(){toast('Could not add the page.',5000);});
+}
+function applyPageSize(){
+ var P=activePane||panes[0];if(!P||!P.info)return;
+ var n=curPageIdx(P),w=fromU($('cp-w').value),h=fromU($('cp-h').value);
+ if(!sizeOk(w,h)){toast('Width and height must be between 0.5 and 200 inches (36 to 14400 points).',5000);return;}
+ api('/page_resize',{doc:P.doc,page:n,width:w,height:h}).then(function(r){
+  if(r.error){toast(r.error,6000);return;}
+  togglePop('pgpop');reloadDoc(P.doc,n);
+ }).catch(function(){toast('Could not resize the page.',5000);});
+}
+function deletePage(){
+ var P=activePane||panes[0];if(!P||!P.info)return;
+ if(!delArm){delArm=1;$('pg-del').textContent='Click again to delete';setTimeout(function(){delArm=0;$('pg-del').textContent='Delete page';},3500);return;}
+ delArm=0;$('pg-del').textContent='Delete page';var n=curPageIdx(P);
+ api('/page_delete',{doc:P.doc,page:n}).then(function(r){
+  if(r.error){toast(r.error,6000);return;}
+  togglePop('pgpop');reloadDoc(P.doc,Math.max(0,n-1));
+ }).catch(function(){toast('Could not delete the page.',5000);});
+}
+/* ---- resize a page with the mouse (drag the right edge, bottom edge or corner) ---- */
+function mkDiv(cls){var d=document.createElement('div');d.className=cls;return d;}
+function addPsize(P){
+ P.pages.forEach(function(pg,n){
+  if(pg.ph)return;var r=mkDiv('phr'),b=mkDiv('phb'),c=mkDiv('phc');
+  pg.el.appendChild(r);pg.el.appendChild(b);pg.el.appendChild(c);pg.ph=[r,b,c];
+  r.addEventListener('mousedown',function(e){pageResizeDrag(P,pg,n,'r',e);});
+  b.addEventListener('mousedown',function(e){pageResizeDrag(P,pg,n,'b',e);});
+  c.addEventListener('mousedown',function(e){pageResizeDrag(P,pg,n,'rb',e);});
+ });
+}
+function removePsize(P){P.pages.forEach(function(pg){if(pg.ph){pg.ph.forEach(function(h){h.remove();});pg.ph=null;}});}
+function pageResizeDrag(P,pg,n,mode,e){
+ e.preventDefault();e.stopPropagation();activePane=P;
+ var d=pg.el,sz=P.info.pages[n],w0=d.clientWidth,h0=d.clientHeight,x0=e.clientX,y0=e.clientY,ppx=sz[0]/w0,nw=w0,nh=h0,tip=$('ptip');
+ tip.style.display='block';
+ dragH(function(ev){
+  if(mode!=='b')nw=Math.max(40/ppx,w0+(ev.clientX-x0));
+  if(mode!=='r')nh=Math.max(40/ppx,h0+(ev.clientY-y0));
+  d.style.width=nw+'px';d.style.height=nh+'px';
+  tip.style.left=(ev.clientX+14)+'px';tip.style.top=(ev.clientY+14)+'px';tip.textContent=toU(nw*ppx)+' \u00d7 '+toU(nh*ppx)+' '+unitNow();
+ },function(){
+  tip.style.display='none';
+  var wp=Math.round(nw*ppx),hp=Math.round(nh*ppx);
+  if(wp===Math.round(sz[0])&&hp===Math.round(sz[1])){relayout(P,true);return;}
+  api('/page_resize',{doc:P.doc,page:n,width:wp,height:hp}).then(function(r){
+   if(r.error){toast(r.error,6000);relayout(P,true);return;}reloadDoc(P.doc,n);
+  }).catch(function(){relayout(P,true);});
+ });
+}
+
+/* ---- selecting, moving and resizing images / text boxes ---- */
+function renameUndo(doc,page,ox,nx){undoStack.forEach(function(u){if(u.doc===doc&&u.page===page&&u.xref===ox)u.xref=nx;});}
+function pagePt(ev){var r=osel.pg.el.getBoundingClientRect(),k=osel.P.info.pages[osel.n][0]/r.width;return {x:(ev.clientX-r.left)*k,y:(ev.clientY-r.top)*k};}
+function clearSel(){if(osel){if(osel.el&&osel.el.parentNode)osel.el.parentNode.removeChild(osel.el);osel=null;}updateFmtVisibility();}
+function positionSel(){
+ if(!osel)return;var k=osel.pg.el.clientWidth/osel.P.info.pages[osel.n][0],r=osel.o.vrect,s=osel.el.style;
+ s.left=(r[0]*k)+'px';s.top=(r[1]*k)+'px';s.width=((r[2]-r[0])*k)+'px';s.height=((r[3]-r[1])*k)+'px';
+}
+function selectObject(P,n,o){
+ clearSel();var pg=P.pages[n];if(!pg)return;
+ var box=mkDiv('selbox');
+ (o.kind==='image'?['nw','ne','sw','se']:['e']).forEach(function(h){var d=mkDiv('sh sh-'+h);d.dataset.h=h;box.appendChild(d);});
+ pg.el.appendChild(box);osel={P:P,pg:pg,n:n,o:o,el:box};positionSel();
+ box.addEventListener('mousedown',onSelDown);box.addEventListener('dblclick',function(e){e.preventDefault();editTextObject();});
+ if(o.kind==='text'&&o.meta)syncFmtFromMeta(o.meta);
+ updateFmtVisibility();
+}
+function onSelDown(e){
+ if(e.button!==0||!osel)return;e.preventDefault();e.stopPropagation();activePane=osel.P;
+ var h=e.target&&e.target.dataset?e.target.dataset.h:null;
+ if(h&&osel.o.kind==='image')selResizeImg(e,h);else if(h&&osel.o.kind==='text')selResizeText(e);else selMove(e);
+}
+function selMove(e){
+ var P=osel.P,n=osel.n,k=osel.pg.el.clientWidth/P.info.pages[n][0],r0=osel.o.vrect.slice(),x0=e.clientX,y0=e.clientY,moved=false,pw=P.info.pages[n][0],ph=P.info.pages[n][1];
+ dragH(function(ev){
+  var dx=(ev.clientX-x0)/k,dy=(ev.clientY-y0)/k,w=r0[2]-r0[0],h=r0[3]-r0[1];
+  var nx=Math.max(0,Math.min(pw-w,r0[0]+dx)),ny=Math.max(0,Math.min(ph-h,r0[1]+dy));
+  if(w>=pw)nx=r0[0]+dx;if(h>=ph)ny=r0[1]+dy;
+  moved=moved||Math.abs(dx)+Math.abs(dy)>0.5;osel.o.vrect=[nx,ny,nx+w,ny+h];positionSel();
+ },function(){if(moved)commitObjRect();});
+}
+function selResizeImg(e,h){
+ var r0=osel.o.vrect.slice(),w0=r0[2]-r0[0],h0=r0[3]-r0[1],left=(h==='nw'||h==='sw'),top=(h==='nw'||h==='ne');
+ var ax=left?r0[2]:r0[0],ay=top?r0[3]:r0[1];
+ dragH(function(ev){
+  var p=pagePt(ev),s=Math.max(Math.abs(p.x-ax)/w0,Math.abs(p.y-ay)/h0);   // proportions stay locked
+  s=Math.max(s,12/Math.min(w0,h0));
+  var W=w0*s,H=h0*s,x0=left?ax-W:ax,y0=top?ay-H:ay;
+  osel.o.vrect=[x0,y0,x0+W,y0+H];positionSel();
+ },commitObjRect);
+}
+function selResizeText(e){
+ var o=osel.o,r0=o.vrect.slice();
+ dragH(function(ev){var p=pagePt(ev),w=Math.max(40,p.x-r0[0]);o.vrect=[r0[0],r0[1],r0[0]+w,r0[3]];positionSel();},
+  function(){var m=Object.assign({},o.meta||{});m.width=o.vrect[2]-o.vrect[0];replaceTextObject(m);});
+}
+function commitObjRect(){
+ if(!osel)return;var o=osel.o,P=osel.P,n=osel.n;setSaved('saving');
+ api('/obj_set',{doc:P.doc,page:n,xref:o.xref,rect:o.vrect}).then(function(r){
+  if(r.error){toast(r.error,6000);return;}
+  if(r.xref&&r.xref!==o.xref){renameUndo(P.doc,n,o.xref,r.xref);o.xref=r.xref;}
+  refreshDocPage(P.doc,n);
+ }).catch(function(){setSaved('err','server error');});
+}
+function deleteSel(){
+ if(!osel)return;var s=osel;clearSel();setSaved('saving');
+ api('/annot_del',{doc:s.P.doc,page:s.n,xref:s.o.xref}).then(function(r){if(r.err)setSaved('err',r.err);refreshDocPage(s.P.doc,s.n);});
+}
+function listObjs(P,n){return api('/annots/'+P.doc+'/'+n).then(function(l){return Array.isArray(l)?l:[];}).catch(function(){return [];});}
+function hitObject(list,p,kinds){
+ var best=null,ba=1e18;
+ list.forEach(function(a){
+  if(kinds.indexOf(a.kind)<0)return;var r=a.vrect;
+  if(p[0]>=r[0]&&p[0]<=r[2]&&p[1]>=r[1]&&p[1]<=r[3]){var ar=(r[2]-r[0])*(r[3]-r[1]);if(ar<ba){ba=ar;best=a;}}});
+ return best;
+}
+function handSelect(P,pg,n,e){
+ var p=pt(P,pg,e,n);
+ listObjs(P,n).then(function(list){var b=hitObject(list,p,['image','text']);if(b)selectObject(P,n,b);else clearSel();});
+}
+function textPointer(P,pg,n,e){
+ var p=pt(P,pg,e,n);
+ listObjs(P,n).then(function(list){
+  var b=hitObject(list,p,['text']);
+  if(b){selectObject(P,n,b);editTextObject();}else{startText(P,pg,n,e);}
+ });
+}
+
+/* ---- inserting images (file or clipboard) ---- */
+function insertImageBlob(blob){
+ var P=activePane||panes[0];if(!P||!P.info){toast('Open a PDF first.',3000);return;}
+ var n=curPageIdx(P);
+ (window.createImageBitmap?createImageBitmap(blob):Promise.reject(new Error('unsupported'))).then(function(bm){
+  var MAX=2000,sc=Math.min(1,MAX/Math.max(bm.width,bm.height)),c=document.createElement('canvas');
+  c.width=Math.max(1,Math.round(bm.width*sc));c.height=Math.max(1,Math.round(bm.height*sc));
+  c.getContext('2d').drawImage(bm,0,0,c.width,c.height);
+  var data=c.toDataURL('image/png');if(data.length>3500000)data=c.toDataURL('image/jpeg',0.9);
+  var pg=P.pages[n],sz=P.info.pages[n],k=pg.el.clientWidth/sz[0];
+  var nw=bm.width*0.75,nh=bm.height*0.75,f=Math.min(1,0.6*sz[0]/nw,0.6*sz[1]/nh);nw*=f;nh*=f;
+  var mn=Math.min(nw,nh);if(mn<20){nw*=20/mn;nh*=20/mn;}
+  var sc2=P.scrollEl,top=Math.max(0,sc2.scrollTop-pg.el.offsetTop),bot=Math.min(pg.el.clientHeight,sc2.scrollTop+sc2.clientHeight-pg.el.offsetTop);
+  var cy=(bot>top?(top+bot)/2:pg.el.clientHeight/2)/k,cx=sz[0]/2;
+  var x0=Math.max(0,Math.min(sz[0]-nw,cx-nw/2)),y0=Math.max(0,Math.min(sz[1]-nh,cy-nh/2)),rect=[x0,y0,x0+nw,y0+nh];
+  setSaved('saving');
+  return api('/obj_add',{doc:P.doc,page:n,kind:'image',rect:rect,png:data}).then(function(r){
+   if(r.error){toast('Could not insert the image: '+r.error,7000);return;}
+   undoStack.push({doc:P.doc,page:n,xref:r.xref});
+   $('impop').style.display='none';setTool('hand');refreshDocPage(P.doc,n);
+   selectObject(P,n,{xref:r.xref,kind:'image',vrect:rect,meta:null});
+   toast('Image added. Drag it to move, drag a corner to resize (proportions stay locked).',5000);
+  });
+ }).catch(function(e){toast('Could not read this image.',5000);});
+}
+$('imfile').addEventListener('change',function(){var f=this.files&&this.files[0];if(f)insertImageBlob(f);this.value='';});
+document.addEventListener('paste',function(e){
+ var t=e.target;if(t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'))return;
+ if(!panes.length)return;var items=(e.clipboardData&&e.clipboardData.items)||[];
+ for(var i=0;i<items.length;i++){if(items[i].type&&items[i].type.indexOf('image/')===0){var b=items[i].getAsFile();if(b){e.preventDefault();insertImageBlob(b);return;}}}
+});
+
+/* ---- formatted text (any installed font, size, bold / italic / underline, colour, highlight) ---- */
+var FCOLS=['#000000','#d12020','#1f5fe0','#1d8f3a','#8a2be2','#ffffff'],HCOLS=['#ffe14d','#7be37b','#ff9ecb','#8fd0ff','#ffb25c'];
+function buildFontSelect(){
+ var s=$('fnt');s.innerHTML='';
+ FONTS.forEach(function(f){var o=document.createElement('option');o.value=f;o.textContent=f;o.style.fontFamily='"'+f+'"';s.appendChild(o);});
+ if(FONTS.length&&FONTS.indexOf(FMT.font)<0)FMT.font=FONTS.indexOf('Arial')>=0?'Arial':FONTS[0];
+ syncFmtUI();
+}
+function buildFmtUI(){
+ var a=$('fsw');a.innerHTML='';
+ FCOLS.forEach(function(c){var b=document.createElement('button');b.className='dot';b.style.background=c;b.title='Text colour '+c;b.onclick=function(){setFmt('color',c);};a.appendChild(b);});
+ var h=$('fhsw');h.innerHTML='';
+ HCOLS.forEach(function(c){var b=document.createElement('button');b.className='dot';b.style.background=c;b.title='Highlight colour '+c;b.onclick=function(){FMT.hlc=c;setFmt('hl',true);};h.appendChild(b);});
+ $('fcol').oninput=function(){setFmt('color',this.value);};
+ $('fhcol').oninput=function(){FMT.hlc=this.value;setFmt('hl',true);};
+ $('fsz').onchange=function(){setFmt('size',clampSize(this.value));};
+ $('ftools').addEventListener('mousedown',function(e){if(e.target&&e.target.tagName==='BUTTON')e.preventDefault();});
+}
+function clampSize(v){v=parseFloat(v);if(!isFinite(v))v=FMT.size;return Math.max(6,Math.min(200,Math.round(v*10)/10));}
+function stepSize(d){setFmt('size',clampSize(FMT.size+d));}
+function toggleFmt(k){setFmt(k,!FMT[k]);}
+function syncFmtUI(){
+ var f=$('fnt');if(FONTS.indexOf(FMT.font)>=0)f.value=FMT.font;
+ $('fsz').value=FMT.size;
+ $('f-b').classList.toggle('on',FMT.b);$('f-i').classList.toggle('on',FMT.i);$('f-u').classList.toggle('on',FMT.u);$('f-hl').classList.toggle('on',FMT.hl);
+ $('fcol').value=FMT.color;$('fhcol').value=FMT.hlc;
+}
+function syncFmtFromMeta(m){
+ FMT.font=m.font||FMT.font;FMT.size=m.size||FMT.size;FMT.b=!!m.b;FMT.i=!!m.i;FMT.u=!!m.u;FMT.color=m.color||FMT.color;FMT.hl=!!m.hl;FMT.hlc=m.hlc||FMT.hlc;syncFmtUI();
+}
+function updateFmtVisibility(){var show=(tool==='text')||!!ed||!!(osel&&osel.o.kind==='text');$('ftools').style.display=show?'flex':'none';}
+function fmtCss(ta){
+ ta.style.fontFamily='"'+FMT.font+'", sans-serif';ta.style.fontSize=(FMT.size/ed.ppx)+'px';ta.style.fontWeight=FMT.b?'700':'400';
+ ta.style.fontStyle=FMT.i?'italic':'normal';ta.style.textDecoration=FMT.u?'underline':'none';ta.style.color=FMT.color;
+ ta.style.background=FMT.hl?FMT.hlc:'rgba(255,255,255,.93)';
+}
+var fmtTimer=0,fmtBusy=false,fmtDirty=false;
+function setFmt(key,val){
+ FMT[key]=val;syncFmtUI();
+ if(ed){fmtCss(ed.ta);var a=document.activeElement;if(a!==$('fsz')&&a!==$('fnt'))ed.ta.focus();}
+ else if(osel&&osel.o.kind==='text'){clearTimeout(fmtTimer);fmtTimer=setTimeout(function(){if(fmtBusy){fmtDirty=true;return;}runFmt();},250);}
+}
+function runFmt(){
+ if(!osel||osel.o.kind!=='text')return;fmtBusy=true;fmtDirty=false;
+ var m=Object.assign({},osel.o.meta||{},{font:FMT.font,size:FMT.size,b:FMT.b,i:FMT.i,u:FMT.u,color:FMT.color,hl:FMT.hl,hlc:FMT.hlc});
+ var p=replaceTextObject(m);
+ Promise.resolve(p).then(function(){fmtBusy=false;if(fmtDirty)runFmt();}).catch(function(){fmtBusy=false;});
+}
+function breakWord(w,ctx,maxW){var out=[],cur='';for(var i=0;i<w.length;i++){var t=cur+w[i];if(ctx.measureText(t).width>maxW&&cur){out.push(cur);cur=w[i];}else cur=t;}if(cur)out.push(cur);return out;}
+function wrapLines(text,ctx,maxW){
+ var lines=[];
+ text.split('\n').forEach(function(par){
+  if(par===''){lines.push('');return;}
+  var line='';
+  par.split(' ').forEach(function(w){
+   var frags=ctx.measureText(w).width>maxW?breakWord(w,ctx,maxW):[w];
+   frags.forEach(function(f,fi){
+    var test=line?(fi===0?line+' '+f:line+f):f;
+    if(ctx.measureText(test).width<=maxW||!line)line=test;else{lines.push(line);line=f;}
+   });
+  });
+  lines.push(line);
+ });
+ return lines;
+}
+function renderText(meta){
+ var S=Math.min(4,8000/Math.max(40,meta.width)),c,x,lines,fs,pad,lh,font;
+ for(var attempt=0;attempt<4;attempt++){
+  c=document.createElement('canvas');x=c.getContext('2d');
+  fs=meta.size*S;pad=3*S;lh=fs*1.25;font=(meta.i?'italic ':'')+(meta.b?'bold ':'')+fs+'px "'+meta.font+'", sans-serif';
+  x.font=font;lines=wrapLines(meta.text,x,meta.width*S-2*pad);
+  if(lines.length*lh+2*pad<=8000)break;S=S/2;
+ }
+ c.width=Math.max(1,Math.ceil(meta.width*S));c.height=Math.max(1,Math.ceil(lines.length*lh+2*pad));
+ x=c.getContext('2d');x.font=font;x.textBaseline='alphabetic';
+ lines.forEach(function(ln,i){
+  var top=pad+i*lh,base=top+fs*0.95,tw=x.measureText(ln).width;
+  if(meta.hl&&ln){x.fillStyle=meta.hlc;x.fillRect(pad-fs*0.08,top,tw+fs*0.16,lh);}
+  x.fillStyle=meta.color;x.fillText(ln,pad,base);
+  if(meta.u&&ln){x.fillRect(pad,base+fs*0.1,tw,Math.max(1,fs/15));}
+ });
+ return {data:c.toDataURL('image/png'),w:c.width/S,h:c.height/S};
+}
 function startText(P,pg,n,e){
  commitText();
  var r=pg.ov.getBoundingClientRect(),x=e.clientX-r.left,y=e.clientY-r.top,ppx=P.info.pages[n][0]/r.width;
- var ta=document.createElement('textarea');ta.className='tbox';ta.style.left=x+'px';ta.style.top=y+'px';
- ta.style.fontSize=(OPT.text.w/ppx)+'px';ta.style.color=rgb(PAL.text[OPT.text.c]);ta.style.width=Math.min(260,Math.max(120,r.width-x-8))+'px';ta.rows=1;
- pg.el.appendChild(ta);
- tb={ta:ta,P:P,n:n,x:x,y:y,k:ppx,done:false};
+ openEditor(P,pg,n,x,y,ppx,Math.max(60,Math.min(r.width-x-4,240/ppx*1)),'',null);
+}
+function openEditor(P,pg,n,x,y,ppx,wcss,text,obj){
+ var ta=document.createElement('textarea');ta.className='tbox';ta.style.left=x+'px';ta.style.top=y+'px';ta.style.width=wcss+'px';ta.rows=1;ta.value=text;
+ ed={P:P,pg:pg,n:n,ta:ta,ppx:ppx,x:x,y:y,obj:obj,done:false};fmtCss(ta);pg.el.appendChild(ta);
  function grow(){ta.style.height='auto';ta.style.height=ta.scrollHeight+'px';}
  ta.addEventListener('input',grow);
- ta.addEventListener('keydown',function(ev){ev.stopPropagation();if(ev.key==='Enter'&&!ev.shiftKey){ev.preventDefault();commitText();}else if(ev.key==='Escape'){tb.done=true;ta.remove();tb=null;}});
- ta.addEventListener('blur',function(){setTimeout(commitText,60);});
- setTimeout(function(){ta.focus();grow();},0);
+ ta.addEventListener('keydown',function(ev){ev.stopPropagation();if(ev.key==='Escape'){commitText();}});
+ ta.addEventListener('blur',function(ev){var rt=ev.relatedTarget;if(rt&&$('ftools').contains(rt))return;setTimeout(function(){if(ed&&ed.ta===ta)commitText();},120);});
+ updateFmtVisibility();setTimeout(function(){ta.focus();grow();},0);
 }
 function commitText(){
- if(!tb||tb.done)return;var t=tb;t.done=true;tb=null;
- var val=t.ta.value.replace(/\s+$/,''),w=t.ta.offsetWidth,h=t.ta.scrollHeight;t.ta.remove();
+ if(!ed||ed.done)return;var t=ed;t.done=true;ed=null;
+ var val=t.ta.value.replace(/\s+$/,''),w=t.ta.offsetWidth||200;t.ta.remove();updateFmtVisibility();
  if(!val)return;
- if(/[^\u0000-\u00ff]/.test(val)){toast('The built-in PDF font can only draw Latin characters. Please remove other scripts.',6000);return;}
- commit(t.P,t.n,{type:'text',text:val,size:OPT.text.w,color:PAL.text[OPT.text.c],rect:[t.x*t.k,t.y*t.k,(t.x+w)*t.k+6,(t.y+h)*t.k+8]});
+ var meta={text:val,font:FMT.font,size:FMT.size,b:FMT.b,i:FMT.i,u:FMT.u,color:FMT.color,hl:FMT.hl,hlc:FMT.hlc,width:Math.max(40,w*t.ppx)};
+ var img=renderText(meta),x=t.x*t.ppx,y=t.y*t.ppx,rect=[x,y,x+img.w,y+img.h],P=t.P,n=t.n;
+ setSaved('saving');
+ var call=t.obj?api('/obj_set',{doc:P.doc,page:n,xref:t.obj.xref,rect:rect,png:img.data,meta:meta}):api('/obj_add',{doc:P.doc,page:n,kind:'text',rect:rect,png:img.data,meta:meta});
+ call.then(function(r){
+  if(r.error){toast('Could not save the text: '+r.error,7000);return;}
+  if(t.obj)renameUndo(P.doc,n,t.obj.xref,r.xref);else undoStack.push({doc:P.doc,page:n,xref:r.xref});
+  refreshDocPage(P.doc,n);selectObject(P,n,{xref:r.xref,kind:'text',vrect:rect,meta:meta});
+ }).catch(function(){setSaved('err','server error');});
+}
+function editTextObject(){
+ if(!osel||osel.o.kind!=='text')return;
+ var o=osel.o,m=o.meta||{text:''},P=osel.P,pg=osel.pg,n=osel.n,k=pg.el.clientWidth/P.info.pages[n][0];
+ syncFmtFromMeta(m);clearSel();
+ openEditor(P,pg,n,o.vrect[0]*k,o.vrect[1]*k,1/k,(m.width||(o.vrect[2]-o.vrect[0]))*k,m.text||'',o);
+}
+function replaceTextObject(meta){
+ if(!osel||osel.o.kind!=='text')return null;
+ var s=osel,o=s.o,P=s.P,n=s.n,img=renderText(meta),x=o.vrect[0],y=o.vrect[1],rect=[x,y,x+img.w,y+img.h];
+ setSaved('saving');
+ return api('/obj_set',{doc:P.doc,page:n,xref:o.xref,rect:rect,png:img.data,meta:meta}).then(function(r){
+  if(r.error){toast(r.error,6000);return;}
+  renameUndo(P.doc,n,o.xref,r.xref);o.xref=r.xref;o.vrect=rect;o.meta=meta;if(osel===s)positionSel();refreshDocPage(P.doc,n);
+ });
+}
+function loadFonts(){
+ fetch(U('/fonts')).then(function(r){return r.json();}).then(function(l){FONTS=(Array.isArray(l)&&l.length)?l:['Arial','Times New Roman','Courier New'];buildFontSelect();})
+  .catch(function(){FONTS=['Arial','Times New Roman','Courier New'];buildFontSelect();});
 }
 
 /* ================= PDF reader: search ================= */
@@ -1390,6 +1765,8 @@ document.addEventListener('keydown',function(e){
  if(e.ctrlKey&&k.toLowerCase()==='s'){e.preventDefault();savePdf();return;}
  if(e.ctrlKey&&k.toLowerCase()==='f'&&hasPdf){e.preventDefault();$('q').focus();$('q').select();return;}
  if(typing){if(e.altKey)e.preventDefault();return;}
+ if(osel&&(k==='Delete'||k==='Backspace')){e.preventDefault();deleteSel();return;}
+ if(k==='Escape'&&osel){clearSel();return;}
  if(e.ctrlKey&&k.toLowerCase()==='z'){e.preventDefault();undo();return;}
  var act=keyAct[combo(e)];
  if(act&&hasVideo){e.preventDefault();runAction(act);return;}
@@ -1480,6 +1857,56 @@ def pdf_log(msg):
             f.write(time.strftime("%Y-%m-%d %H:%M:%S  ") + msg + "\n")
     except Exception:
         pass
+
+
+_FONT_STYLE_WORDS = {"bold", "italic", "oblique", "regular"}
+
+
+def _font_families(value_name):
+    """'Arial Bold Italic (TrueType)' / 'Cambria & Cambria Math (TrueType)' -> family names."""
+    name = re.sub(r"\s*\((TrueType|OpenType|All res|VGA res)\)\s*$", "", value_name or "", flags=re.I)
+    out = []
+    for part in name.split(" & "):
+        words = part.strip().split()
+        while len(words) > 1 and words[-1].lower() in _FONT_STYLE_WORDS:
+            words.pop()
+        fam = " ".join(words).strip()
+        if fam:
+            out.append(fam)
+    return out
+
+
+_FONTS_CACHE = []
+
+
+def system_fonts():
+    """Font families installed on this computer (Windows registry); common fallbacks elsewhere."""
+    if _FONTS_CACHE:
+        return list(_FONTS_CACHE)
+    names = set()
+    if IS_WIN:
+        try:
+            import winreg
+            for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                try:
+                    with winreg.OpenKey(root, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts") as k:
+                        i = 0
+                        while True:
+                            try:
+                                value_name = winreg.EnumValue(k, i)[0]
+                            except OSError:
+                                break
+                            i += 1
+                            names.update(_font_families(value_name))
+                except OSError:
+                    pass
+        except Exception:
+            pass
+    if not names:
+        names = {"Arial", "Times New Roman", "Courier New", "Verdana", "Georgia", "Calibri", "Segoe UI",
+                 "Tahoma", "Trebuchet MS", "Comic Sans MS"}
+    _FONTS_CACHE[:] = sorted(names, key=str.lower)
+    return list(_FONTS_CACHE)
 
 
 class PdfStore:
@@ -1588,6 +2015,14 @@ class PdfStore:
                 r = q
         return [r.x0, r.y0, r.x1, r.y1]
 
+    def _annot_visible(self, page, r):
+        """Annotation rectangles are stored un-rotated; give back the on-screen (rotated) rectangle."""
+        if page.rotation:
+            q = r * page.rotation_matrix
+            q.normalize()
+            r = q
+        return [r.x0, r.y0, r.x1, r.y1]
+
     # ---- reading
     def words(self, path, n):
         with self.lock:
@@ -1601,9 +2036,23 @@ class PdfStore:
             out = []
             for a in (page.annots() or []):
                 r = a.rect
-                item = {"xref": a.xref, "type": a.type[1], "rect": [r.x0, r.y0, r.x1, r.y1]}
+                item = {"xref": a.xref, "type": a.type[1], "rect": [r.x0, r.y0, r.x1, r.y1],
+                        "vrect": self._annot_visible(page, r), "kind": "other"}
                 if page.rotation:                       # also offer the rotated view of the same box
-                    item["rect2"] = self._visible(page, r)
+                    item["rect2"] = item["vrect"]
+                if item["type"] == "Stamp":
+                    try:
+                        info = a.info or {}
+                        if info.get("title") == "StudyLockText":
+                            item["kind"] = "text"
+                            try:
+                                item["meta"] = json.loads(info.get("subject") or "{}")
+                            except ValueError:
+                                item["meta"] = {"text": info.get("content", "")}
+                        elif info.get("title") == "StudyLockImage":
+                            item["kind"] = "image"
+                    except Exception:
+                        pass
                 out.append(item)
             return out
 
@@ -1685,6 +2134,155 @@ class PdfStore:
                 self._dirty(path, e)
                 pdf_log(f"erase xref={xref} page={n + 1} file={os.path.basename(path)}")
             return {"err": None}
+
+    # ---- pages
+    @staticmethod
+    def _size(v, lo=36.0, hi=14400.0):
+        v = float(v)
+        if not (v == v) or v < lo or v > hi:
+            raise ValueError(f"page sizes must be between {int(lo)} and {int(hi)} points")
+        return v
+
+    def page_insert(self, path, at, width, height, count=1):
+        with self.lock:
+            e = self._entry(path)
+            d = e["doc"]
+            w, h = self._size(width), self._size(height)
+            count = max(1, min(50, int(count)))
+            at = int(at)
+            first = at if 0 <= at < len(d) else len(d)
+            for i in range(count):
+                d.new_page(pno=first + i if first + i < len(d) else -1, width=w, height=h)
+            self._dirty(path, e)
+            pdf_log(f"insert {count} blank page(s) {w:.0f}x{h:.0f} at {first + 1} file={os.path.basename(path)}")
+            return {"index": first, "err": None}
+
+    def page_delete(self, path, n):
+        with self.lock:
+            e = self._entry(path)
+            d = e["doc"]
+            if len(d) <= 1:
+                raise ValueError("a PDF needs at least one page")
+            d.delete_page(int(n))
+            self._dirty(path, e)
+            pdf_log(f"delete page {int(n) + 1} file={os.path.basename(path)}")
+            return {"err": None}
+
+    def page_resize(self, path, n, width, height):
+        """Change the size of one page. The top-left corner stays where it is."""
+        with self.lock:
+            e = self._entry(path)
+            page = e["doc"][int(n)]
+            w, h = self._size(width), self._size(height)
+            mb = page.mediabox                      # raw PDF box (origin bottom-left)
+            rot = page.rotation
+            rw, rh = (h, w) if rot in (90, 270) else (w, h)
+            cb = page.cropbox
+            if abs(cb.width - mb.width) > 1 or abs(cb.height - mb.height) > 1:
+                raise ValueError("this page has a crop area, so it cannot be resized here")
+            page.set_mediabox(self.fz.Rect(mb.x0, mb.y1 - rh, mb.x0 + rw, mb.y1))
+            if abs(page.rect.width - w) > 1 or abs(page.rect.height - h) > 1:
+                page.set_mediabox(mb)
+                raise RuntimeError("this page could not be resized")
+            self._dirty(path, e)
+            pdf_log(f"resize page {int(n) + 1} to {w:.0f}x{h:.0f} file={os.path.basename(path)}")
+            return {"err": None}
+
+    # ---- images and formatted text (both are Stamp annotations that can be moved / resized / edited)
+    def _add_image_annot(self, page, rect, data):
+        errs = []
+        try:                                       # 1) image file (best documented way)
+            fd, tmp = tempfile.mkstemp(suffix=".jpg" if data[:2] == b"\xff\xd8" else ".png")
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                a = page.add_stamp_annot(rect, stamp=tmp)
+            finally:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+            if a is not None:
+                return a
+        except Exception as ex:
+            errs.append(str(ex))
+        try:                                       # 2) pixmap
+            a = page.add_stamp_annot(rect, stamp=self.fz.Pixmap(data))
+            if a is not None:
+                return a
+        except Exception as ex:
+            errs.append(str(ex))
+        try:                                       # 3) raw bytes
+            a = page.add_stamp_annot(rect, stamp=data)
+            if a is not None:
+                return a
+        except Exception as ex:
+            errs.append(str(ex))
+        raise RuntimeError("could not create the image object: " + "; ".join(errs))
+
+    @staticmethod
+    def _stamp_info(a, kind, meta):
+        info = {"title": "StudyLockText" if kind == "text" else "StudyLockImage"}
+        if kind == "text":
+            info["content"] = str(meta.get("text", ""))[:2000]
+            info["subject"] = json.dumps(meta)[:6000]
+        try:
+            a.set_info(**info)
+        except TypeError:
+            a.set_info(info)
+
+    @staticmethod
+    def _png(b):
+        raw = str(b.get("png", ""))
+        return base64.b64decode(raw.split(",", 1)[-1])
+
+    def obj_add(self, path, n, b):
+        with self.lock:
+            e = self._entry(path)
+            page = e["doc"][int(n)]
+            kind = "text" if b.get("kind") == "text" else "image"
+            rect = self._unrot_rect(page, b["rect"])
+            a = self._add_image_annot(page, rect, self._png(b))
+            self._stamp_info(a, kind, b.get("meta") or {})
+            xref = a.xref
+            self._dirty(path, e)
+            pdf_log(f"add {kind} object xref={xref} page={int(n) + 1} file={os.path.basename(path)}")
+            return {"xref": xref, "err": None}
+
+    def obj_set(self, path, n, b):
+        """Move / resize an object (no 'png'), or replace it with a new picture of itself (with 'png')."""
+        with self.lock:
+            e = self._entry(path)
+            page = e["doc"][int(n)]
+            a = page.load_annot(int(b["xref"]))
+            if a is None:
+                raise RuntimeError("that object no longer exists")
+            rect = self._unrot_rect(page, b["rect"])
+            try:
+                title = (a.info or {}).get("title")
+            except Exception:
+                title = None
+            kind = "text" if title == "StudyLockText" else "image"
+            if b.get("png"):
+                page.delete_annot(a)
+                new = self._add_image_annot(page, rect, self._png(b))
+                self._stamp_info(new, kind, b.get("meta") or {})
+                xref = new.xref
+            else:
+                a.set_rect(rect)
+                xref = a.xref
+                if not page.rotation and (abs(a.rect.width - rect.width) > 0.6 or abs(a.rect.height - rect.height) > 0.6):
+                    info = a.info                       # fallback: draw the object again at the new place
+                    data = a.get_pixmap(matrix=self.fz.Matrix(4, 4), alpha=True).tobytes("png")
+                    page.delete_annot(a)
+                    new = self._add_image_annot(page, rect, data)
+                    try:
+                        new.set_info(title=info.get("title"), content=info.get("content"), subject=info.get("subject"))
+                    except Exception:
+                        pass
+                    xref = new.xref
+            self._dirty(path, e)
+            return {"xref": xref, "err": None}
 
     def _write(self, path, data):
         """Write bytes into the original file. Returns None or an error string."""
@@ -1868,6 +2466,8 @@ class LectureServer:
                     m = re.fullmatch(r"/annots/(\d+)/(\d+)", path)
                     if m:
                         return self._json(srv.store.annots(self._pdf_path(m.group(1)), int(m.group(2))))
+                    if path == "/fonts":
+                        return self._json(system_fonts())
                 except Exception as e:
                     return self._json({"error": str(e)}, 500)
                 self._json({}, 404)
@@ -1916,6 +2516,18 @@ class LectureServer:
                                                            body["xref"]))
                     elif path == "/save":
                         return self._json(srv.store.save(self._pdf_path(body["doc"])))
+                    elif path == "/obj_add":
+                        return self._json(srv.store.obj_add(self._pdf_path(body["doc"]), int(body["page"]), body))
+                    elif path == "/obj_set":
+                        return self._json(srv.store.obj_set(self._pdf_path(body["doc"]), int(body["page"]), body))
+                    elif path == "/page_insert":
+                        return self._json(srv.store.page_insert(self._pdf_path(body["doc"]), body.get("at", -1),
+                                                                body["width"], body["height"], body.get("count", 1)))
+                    elif path == "/page_delete":
+                        return self._json(srv.store.page_delete(self._pdf_path(body["doc"]), int(body["page"])))
+                    elif path == "/page_resize":
+                        return self._json(srv.store.page_resize(self._pdf_path(body["doc"]), int(body["page"]),
+                                                                body["width"], body["height"]))
                 except Exception as e:
                     return self._json({"error": str(e)})
                 self._json({})

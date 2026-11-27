@@ -23,6 +23,8 @@ PDF reading in both modes: 'Open PDF' in the study room (any PDF from the PC), '
 DOUBT SOLVING (Tapasya only): a study-only browser inside the study room. The program checks every question,
 searches itself, shows only allow-listed study sites as clean pages and only approved study videos.
 Anything it cannot recognise as study material is refused with a short message.
+Offline spelling help (also Hinglish), instant study suggestions, ranked web results, study videos with related
+videos, and a history of study searches - no accounts, no API keys, nothing paid.
 
 Needs Python 3.9+ (Windows). The study room uses 'pywebview' (Edge WebView2) and 'pymupdf'
 (PDF engine); the GitHub build installs both for you.
@@ -309,6 +311,7 @@ def default_settings():
         "keys": {},
         "pdf_pos": {},               # {pdf path: {"page": n, "zoom": z}} last-read position of every PDF
         "ds": {"domains": [], "channels": []},     # Doubt Solving allow-lists (empty = built-in lists)
+        "ds_hist": [],                              # recent study searches (only ones that found study material)
         "self": {"study": 50, "break": 10, "cycles": 4, "audio": "", "audio_url": "", "volume": 70,
                  "pdfs": [], "pdf_state": {}, "pdf_night": True},
         "lecture": {"study": 50, "break": 10, "cycles": 2, "url": "", "queue": [], "done": [], "titles": {}, "pos": {},
@@ -352,6 +355,8 @@ def load_data():
     if old.get("tmode") in ("tapasya", "sangharsh"):
         new["tmode"] = old["tmode"]
     new["invert"] = bool(old.get("invert", False))
+    if isinstance(old.get("ds_hist"), list):
+        new["ds_hist"] = [x for x in old["ds_hist"] if isinstance(x, str)][:30]
     if isinstance(old.get("ds"), dict):
         for k in ("domains", "channels"):
             v = old["ds"].get(k)
@@ -2864,6 +2869,7 @@ class PdfStore:
 # only be played if they came out of an approved search. The classifier is a heuristic: when it cannot decide,
 # it says no.
 DS_MSG = "This content is outside Study Mode. Please enter an academic question or study-related topic."
+DS_HINT = "Add the subject or class so it is clear this is a study question, e.g. 'Class 11 Physics: ...' or 'Explain ... in chemistry'."
 
 DS_DEFAULT_DOMAINS = [
     "ncert.nic.in", "ncert.gov.in", "ncertbooks.guru", "cbseacademic.nic.in", "epathshala.nic.in", "diksha.gov.in",
@@ -2942,7 +2948,8 @@ dating girlfriend boyfriend
 """.split()
 _DS_DISTRACT_PHRASES = ["web series", "free fire", "among us", "call of duty", "counter strike", "social media", "youtube shorts",
                         "match highlights", "cricket score", "live score", "movie recommendations", "best movies",
-                        "order online", "online shopping", "music video", "reaction video", "film review", "price list"]
+                        "order online", "online shopping", "music video", "reaction video", "film review", "price list", "cell phone",
+                        "mobile phone", "smart phone", "phone case"]
 _DS_HARD = ["porn", "xxx", "nude", "nudes", "onlyfans", "hentai", "casino", "betting", "satta", "dream11",
             "lottery", "escort", "sex video", "adult video"]
 
@@ -3009,18 +3016,43 @@ class StudyGuard:
         return a >= need and d * 3 <= a
 
     # ---- queries
-    def check_query(self, q):
-        """-> (allowed, cleaned query)"""
+    def _clean(self, q):
+        """Drops search operators; refuses addresses. -> cleaned text or ''"""
         q = (q or "").strip()
         if not q or len(q) > 220:
-            return False, ""
+            return ""
         q = re.sub(r"\b(?:site|inurl|intitle|filetype|related|cache|link):\S*", " ", q, flags=re.I)
         q = re.sub(r"\s+", " ", q).strip()
         low = q.lower()
         if not q or "://" in low or "www." in low or re.search(
                 r"\b[a-z0-9-]+\.(?:com|net|org|in|io|tv|me|co|xyz|app|edu|gov)\b", low):
-            return False, ""                 # no addresses: this is a search box, not an address bar
-        return self.verdict(q), q
+            return ""                        # no addresses: this is a search box, not an address bar
+        return q
+
+    def analyze(self, q):
+        """Spelling-aware check. The corrected query goes through the same study filter as any other query, so
+        spelling help can never let a non-study query through."""
+        c = self._clean(q)
+        if not c:
+            return {"ok": False, "query": "", "original": "", "changed": False, "display": ""}
+        fixed, changed = ds_speller().fix(c)
+        ok = self.verdict(fixed)
+        return {"ok": ok, "query": fixed, "original": c, "changed": changed, "display": DsSpell.pretty(fixed)}
+
+    def check_query(self, q):
+        """-> (allowed, query to search)"""
+        info = self.analyze(q)
+        return info["ok"], info["query"]
+
+    def page_ok(self, host, title, text):
+        """Every opened page is checked, also on allowed sites (an allowed domain is not trusted blindly)."""
+        t = f"{title} {text[:1200]}"
+        a, d, hard = self.score(t)
+        if hard:
+            return False
+        if self.is_general(host):
+            return self.verdict(t)
+        return (d == 0 or d * 3 <= a) and a >= 1
 
     # ---- addresses and results
     def domain_ok(self, host):
@@ -3074,6 +3106,767 @@ class StudyGuard:
         if self.channel_trusted(channel):
             return d == 0 and a >= 1.5
         return ta >= 2 and d * 3 <= a
+
+
+# ---- spelling help, suggestions and study topics (all offline, no service, no key) -------------------------------
+_DS_CHAPTERS = """
+Class 11 Physics|Units and Measurements; Motion in a Straight Line; Motion in a Plane; Laws of Motion; Work, Energy and Power; System of Particles and Rotational Motion; Gravitation; Mechanical Properties of Solids; Mechanical Properties of Fluids; Thermal Properties of Matter; Thermodynamics; Kinetic Theory; Oscillations; Waves
+Class 12 Physics|Electric Charges and Fields; Electrostatic Potential and Capacitance; Current Electricity; Moving Charges and Magnetism; Magnetism and Matter; Electromagnetic Induction; Alternating Current; Electromagnetic Waves; Ray Optics and Optical Instruments; Wave Optics; Dual Nature of Radiation and Matter; Atoms; Nuclei; Semiconductor Electronics
+Class 11 Chemistry|Some Basic Concepts of Chemistry; Structure of Atom; Classification of Elements and Periodicity in Properties; Chemical Bonding and Molecular Structure; Thermodynamics; Equilibrium; Redox Reactions; Organic Chemistry Some Basic Principles and Techniques; Hydrocarbons
+Class 12 Chemistry|Solutions; Electrochemistry; Chemical Kinetics; The d- and f-Block Elements; Coordination Compounds; Haloalkanes and Haloarenes; Alcohols, Phenols and Ethers; Aldehydes, Ketones and Carboxylic Acids; Amines; Biomolecules
+Class 11 Biology|The Living World; Biological Classification; Plant Kingdom; Animal Kingdom; Morphology of Flowering Plants; Anatomy of Flowering Plants; Structural Organisation in Animals; Cell The Unit of Life; Biomolecules; Cell Cycle and Cell Division; Photosynthesis in Higher Plants; Respiration in Plants; Plant Growth and Development; Breathing and Exchange of Gases; Body Fluids and Circulation; Excretory Products and their Elimination; Locomotion and Movement; Neural Control and Coordination; Chemical Coordination and Integration
+Class 12 Biology|Sexual Reproduction in Flowering Plants; Human Reproduction; Reproductive Health; Principles of Inheritance and Variation; Molecular Basis of Inheritance; Evolution; Human Health and Disease; Microbes in Human Welfare; Biotechnology Principles and Processes; Biotechnology and its Applications; Organisms and Populations; Ecosystem; Biodiversity and Conservation
+Class 11 Maths|Sets; Relations and Functions; Trigonometric Functions; Complex Numbers and Quadratic Equations; Linear Inequalities; Permutations and Combinations; Binomial Theorem; Sequences and Series; Straight Lines; Conic Sections; Introduction to Three Dimensional Geometry; Limits and Derivatives; Statistics; Probability
+Class 12 Maths|Relations and Functions; Inverse Trigonometric Functions; Matrices; Determinants; Continuity and Differentiability; Application of Derivatives; Integrals; Application of Integrals; Differential Equations; Vector Algebra; Three Dimensional Geometry; Linear Programming; Probability
+Class 10 Science|Chemical Reactions and Equations; Acids, Bases and Salts; Metals and Non-metals; Carbon and its Compounds; Life Processes; Control and Coordination; How do Organisms Reproduce; Heredity; Light Reflection and Refraction; The Human Eye and the Colourful World; Electricity; Magnetic Effects of Electric Current; Our Environment
+Class 9 Science|Matter in Our Surroundings; Is Matter Around Us Pure; Atoms and Molecules; Structure of the Atom; The Fundamental Unit of Life; Tissues; Motion; Force and Laws of Motion; Gravitation; Work and Energy; Sound; Improvement in Food Resources
+Class 10 Maths|Real Numbers; Polynomials; Pair of Linear Equations in Two Variables; Quadratic Equations; Arithmetic Progressions; Triangles; Coordinate Geometry; Introduction to Trigonometry; Some Applications of Trigonometry; Circles; Areas Related to Circles; Surface Areas and Volumes; Statistics; Probability
+Class 9 Maths|Number Systems; Polynomials; Coordinate Geometry; Linear Equations in Two Variables; Introduction to Euclid's Geometry; Lines and Angles; Triangles; Quadrilaterals; Circles; Heron's Formula; Surface Areas and Volumes; Statistics
+"""
+_DS_CONCEPTS = """
+Physics|Newton's laws of motion; Ohm's law; Kirchhoff's laws; Lenz's law; Faraday's laws of electromagnetic induction; Coulomb's law; Gauss's law; Bernoulli's principle; Projectile motion; Conservation of momentum; Conservation of energy; Simple harmonic motion; Doppler effect; Photoelectric effect; Total internal reflection; Young's double slit experiment; Bohr model of hydrogen atom; Carnot engine; Second law of thermodynamics; First law of thermodynamics; Escape velocity; Kepler's laws; Moment of inertia; Torque; Centripetal force; Friction; Archimedes' principle; Pascal's law; Hooke's law; Biot-Savart law; Ampere's circuital law; Wheatstone bridge; Potentiometer; Transformer; Radioactivity; Nuclear fission and fusion; p-n junction diode; Logic gates; Electric field; Electric potential; Capacitors; Magnetic field; Refraction of light; Lens formula; Mirror formula; Interference of light; Diffraction; Specific heat capacity; Kinetic theory of gases; Work energy theorem; Elastic and inelastic collisions; Equations of motion; Free fall; Circular motion; Universal law of gravitation; Terminal velocity; Surface tension; Viscosity; Heat transfer; Black body radiation; de Broglie wavelength; Half life
+Chemistry|Le Chatelier's principle; Hybridisation; VSEPR theory; Periodic trends; Mole concept; Molarity and molality; Raoult's law; Nernst equation; Rate of reaction; Order of reaction; Arrhenius equation; Hess's law; Gibbs free energy; Enthalpy; Entropy; Aldol condensation; Cannizzaro reaction; Markovnikov's rule; SN1 and SN2 reactions; Electrophilic substitution; Isomerism; Resonance; Inductive effect; Hyperconjugation; Crystal field theory; Valence bond theory; Molecular orbital theory; Buffer solution; pH scale; Electrolysis; Galvanic cell; Ideal gas equation; Chemical bonding; Ionic and covalent bonds; Quantum numbers; Aufbau principle; Electronic configuration; Oxidation number; Balancing redox reactions; Alkanes alkenes and alkynes; Benzene; Polymers; Amino acids and proteins; Carbohydrates; Solubility product; Colligative properties; Acids and bases; Titration; Electronegativity; Ionisation enthalpy; Coordination compounds; Stereoisomerism; Preparation of alcohols
+Biology|Mitosis; Meiosis; Photosynthesis; Cellular respiration; Glycolysis; Krebs cycle; DNA replication; Transcription; Translation; Mendel's laws of inheritance; Natural selection; Human heart; Nephron; Menstrual cycle; Digestive system; Nervous system; Hormones; Photoperiodism; Transpiration; Nitrogen cycle; Food chain and food web; Biodiversity; Genetic engineering; PCR; Immunity; Antibodies; Cell organelles; Prokaryotic and eukaryotic cells; Cell membrane; Osmosis and diffusion; Enzymes; Pollination; Fertilisation; Sex determination; Blood groups; Excretion; Respiratory system; Plant tissues; Animal tissues; Endocrine glands; Reflex action; Evolution; Ecosystem; Population ecology; Biotechnology; Vaccines
+Maths|Quadratic equation; Quadratic formula; Pythagoras theorem; Trigonometric identities; Differentiation; Integration; Limits; Continuity; Chain rule; Product rule; Definite integral; Matrices; Determinants; Probability; Bayes' theorem; Binomial theorem; Arithmetic progression; Geometric progression; Permutations and combinations; Vectors; Complex numbers; Straight lines; Circle; Parabola; Ellipse; Hyperbola; Logarithms; Sets; Relations and functions; Mean median and mode; Standard deviation; Linear programming; Differential equations; Mathematical induction; Polynomials; Coordinate geometry; Mensuration; Inverse trigonometric functions; Maxima and minima; Area under a curve; Three dimensional geometry; Conic sections
+Other|Indian Constitution; Fundamental rights; French Revolution; Mughal Empire; Industrial Revolution; World War II; Water cycle; Plate tectonics; Climate change; Supply and demand; Inflation; GDP; Parts of speech; Tenses in English grammar; Data structures; Binary search; Time complexity
+"""
+_DS_SUBS = {
+    "newton": ["Newton's First Law of Motion", "Newton's Second Law of Motion", "Newton's Third Law of Motion",
+               "Applications of Newton's laws", "NCERT explanation of Newton's laws"],
+    "motion": ["Equations of motion", "Projectile motion", "Circular motion", "Relative motion", "Laws of motion"],
+    "photosynthesis": ["Light reaction of photosynthesis", "Calvin cycle", "Factors affecting photosynthesis", "Photosynthesis class 10 NCERT"],
+    "mitosis": ["Phases of mitosis", "Difference between mitosis and meiosis", "Significance of mitosis"],
+    "meiosis": ["Phases of meiosis", "Difference between mitosis and meiosis", "Significance of meiosis"],
+    "induction": ["Faraday's laws of electromagnetic induction", "Lenz's law", "Motional emf", "Self and mutual inductance", "Eddy currents"],
+    "quadratic": ["Quadratic formula derivation", "Nature of roots of a quadratic equation", "Solving quadratic equations by factorisation", "Completing the square method"],
+    "thermodynamics": ["First law of thermodynamics", "Second law of thermodynamics", "Isothermal and adiabatic processes", "Carnot engine"],
+    "differentiation": ["Differentiation formulas", "Chain rule", "Product and quotient rule", "Application of derivatives"],
+    "integration": ["Integration formulas", "Integration by parts", "Definite integrals and properties", "Application of integrals"],
+    "equilibrium": ["Le Chatelier's principle", "Chemical equilibrium and equilibrium constant", "Ionic equilibrium", "Law of mass action"],
+    "periodic": ["Periodic trends in properties", "Periodic table classification", "Modern periodic law"],
+    "ohm": ["Ohm's law statement and limitations", "Verification of Ohm's law", "Resistance and resistivity", "Ohm's law numericals"],
+    "atom": ["Bohr model of hydrogen atom", "Rutherford's atomic model", "Structure of atom class 11", "Atomic models"],
+    "cell": ["Cell organelles and functions", "Prokaryotic and eukaryotic cells", "Cell cycle and cell division", "Cell membrane structure"],
+    "gravitation": ["Universal law of gravitation", "Acceleration due to gravity", "Escape velocity", "Kepler's laws"],
+    "reflection": ["Total internal reflection", "Reflection of light by mirrors", "Mirror formula"],
+    "refraction": ["Refraction of light through a lens", "Snell's law", "Lens formula and magnification", "Refraction through a prism"],
+    "heredity": ["Mendel's laws of inheritance", "Monohybrid and dihybrid cross", "Sex determination"],
+    "trigonometry": ["Trigonometric identities", "Trigonometric ratios of standard angles", "Heights and distances", "Trigonometric equations"],
+    "probability": ["Conditional probability", "Bayes' theorem", "Probability distributions", "Probability class 10 NCERT"],
+    "chemical": ["Chemical bonding", "Chemical kinetics", "Chemical equilibrium", "Chemical reactions and equations"],
+    "current": ["Current electricity", "Alternating current", "Ohm's law", "Kirchhoff's laws"],
+    "magnetic": ["Magnetic field due to a current", "Magnetic effects of electric current", "Earth's magnetism", "Biot-Savart law"],
+    "wave": ["Wave optics", "Sound waves", "Electromagnetic waves", "Progressive and stationary waves"],
+}
+_DS_PAIRS = [("mitosis", "meiosis"), ("speed", "velocity"), ("distance", "displacement"), ("mass", "weight"), ("scalar", "vector"),
+             ("acid", "base"), ("ionic bond", "covalent bond"), ("DNA", "RNA"), ("photosynthesis", "respiration"),
+             ("series", "parallel circuits"), ("alternating current", "direct current"), ("heat", "temperature"),
+             ("elastic collision", "inelastic collision"), ("prokaryotic cell", "eukaryotic cell"), ("osmosis", "diffusion"),
+             ("SN1", "SN2"), ("permutation", "combination"), ("mean", "median"), ("oxidation", "reduction"),
+             ("endothermic", "exothermic"), ("weather", "climate"), ("arteries", "veins"), ("xylem", "phloem"),
+             ("sound waves", "light waves"), ("speed", "acceleration"), ("work", "energy"), ("mole", "molarity")]
+_DS_EXTRA_VOCAB = """
+acceleration deceleration displacement velocity speed distance momentum impulse collision elastic inelastic torque couple
+lever pulley incline pendulum spring amplitude frequency wavelength resonance harmonic overtone beats echo ultrasound
+intensity decibel focal concave convex prism dispersion spectrum scattering rainbow microscope telescope magnification
+coherent laser nucleus nuclei fission fusion isobar decay halflife alpha beta gamma neutrino charge coulomb potential dipole
+dielectric conductor insulator resistivity conductivity ammeter voltmeter galvanometer solenoid toroid flux inductance
+reactance impedance rectifier amplifier oscillator thermodynamic adiabatic isothermal isobaric isochoric reversible
+irreversible conduction convection radiation specific latent calorie thermometer expansion density viscosity buoyancy
+streamline turbulent bernoulli capillary stress strain modulus elasticity valence electronegativity ionisation ionization
+affinity oxidising anode cathode electrode electrolyte electrolysis molarity molality normality titration indicator
+neutralisation precipitate solubility saturated unsaturated colloid suspension emulsion adsorption absorption alkali
+halogen noble transition lanthanoid actinoid ligand chelate enantiomer chiral racemic nucleophile electrophile
+carbocation carbanion substitution elimination addition polymerisation condensation hydrolysis esterification
+saponification fermentation distillation chromatography crystallisation sublimation allotrope graphite diamond
+fullerene chromosome allele dominant recessive genotype phenotype mutation crossing monohybrid dihybrid codon anticodon
+ribosome mitochondria chloroplast nucleolus vacuole lysosome golgi endoplasmic cytoplasm membrane cytoskeleton
+prokaryote eukaryote prokaryotic eukaryotic fungi algae protozoa bacteriophage antibiotic vaccine antigen antibody
+lymphocyte phagocyte pathogen parasite xylem phloem stomata cuticle meristem cambium parenchyma sclerenchyma
+collenchyma epidermis cortex pericycle endodermis dicot monocot gymnosperm angiosperm zygote embryo endosperm seed
+germination ovary ovule anther stigma style petal sepal placenta ovulation menstruation menstrual gestation lactation
+puberty insulin glucagon thyroxine adrenaline cortisol pituitary hypothalamus transpiration translocation osmosis
+diffusion glycolysis krebs transcription translation replication nephron neuron glucose fructose sucrose starch
+cellulose glycogen lipid lipids vitamin vitamins mineral minerals coefficient variable constant expression identity
+factorisation factorization discriminant root roots hypotenuse perpendicular altitude bisector congruent similar
+parallelogram rhombus trapezium polygon perimeter circumference radius diameter chord secant sector segment
+cylinder cone sphere hemisphere frustum cuboid cube volume surface area degree radian quadrant cosecant secant
+cotangent asymptote vertex focus directrix eccentricity intercept slope gradient abscissa ordinate origin locus
+collinear coplanar dot cross product magnitude unit differential normal maxima minima increasing decreasing monotonic
+antiderivative indefinite definite improper bounded domain range codomain injective surjective bijective inverse
+composite reciprocal rational irrational integer prime factor multiple hcf lcm fraction decimal percentage ratio
+proportion average distribution histogram ogive quartile skewness correlation factorial democracy federalism
+constitution parliament judiciary republic secularism renaissance colonialism nationalism imperialism industrialisation
+urbanisation globalisation monsoon latitude longitude lithosphere atmosphere hydrosphere biosphere erosion weathering
+glacier delta plateau peninsula inflation unemployment poverty budget taxation demand supply elasticity monopoly
+algorithm variable loop array string recursion database network principle theory law laws numerical derivation
+application applications introduction structure properties reactions equation equations formula formulae molecule
+substance mixture compound element metal nonmetal metals oxide hydroxide carbonate sulphate sulfate nitrate chloride
+ammonia methane ethane ethene ethyne benzene ethanol phenol ether ester amide protein enzyme hormone
+""".split()
+_DS_COMMON = """
+a an the of in on at to for from by with without about as is are was were be been being do does did can could should would
+will shall may might must this that these those it its they them their there here what which who whom whose when where why
+how and or but if then than so such very more most less least many much some any all each every both either neither not no
+nor also only just into onto over under between among through during before after above below up down out off again further
+once same other another own too explain solve find give show write define derive prove calculate state describe differentiate
+distinguish compare list name example examples simple language easy detail short answer question questions problem problems
+topic chapter notes class numerical in hindi english please tell me us we you i my your our one two three four five six seven
+eight nine ten first second third meaning meant paragraph line lines sentence word words term terms concept concepts idea
+diagram figure graph graphs table chart steps step method methods way ways use used uses using work works working happen
+happens happened cause causes reason reasons effect effects result results type types kind kinds part parts form forms
+make makes made get gets take takes put set sets new old high low big small large long short good bad best better same
+different similar difference differences relation relationship between main important basic basics general special
+natural human body life living world earth water air light heat sound time space power force energy matter
+kya hai hain ka ke ki ko se me mein par aur ya nahi kaise kyun kyu kaun kab kahan kitna kitni batao bataiye samjhao
+samjhaiye samjhaaiye dikhao likho hal sawal prashn uttar ye yeh wo woh is us iska uska liye lie wala wali
+""".split()
+_DS_HINGLISH = {
+    "gati": "motion", "bal": "force", "urja": "energy", "shakti": "power", "kary": "work", "vidyut": "electric",
+    "chumbak": "magnet", "chumbakiya": "magnetic", "prakash": "light", "dhwani": "sound", "taap": "heat", "ushma": "heat",
+    "tapman": "temperature", "dabav": "pressure", "ghanatva": "density", "veg": "velocity", "vega": "velocity",
+    "tvaran": "acceleration", "gurutvakarshan": "gravitation", "gurutv": "gravity", "parmanu": "atom", "anu": "molecule",
+    "tatva": "element", "yaugik": "compound", "amla": "acid", "kshar": "base", "lavan": "salt", "bhautik": "physics",
+    "rasayan": "chemistry", "ganit": "mathematics", "vigyan": "science", "samikaran": "equation", "sutra": "formula",
+    "koshika": "cell", "niyam": "laws", "siddhant": "theorem", "nyuton": "newton", "nyutan": "newton", "nyuten": "newton",
+    "newten": "newton", "faraday": "faraday", "sanshleshan": "synthesis", "shwasan": "respiration", "pachan": "digestion",
+}
+_DS_HINGLISH_PHRASES = {
+    "prakash sanshleshan": "photosynthesis", "vidyut dhara": "electric current", "chumbakiya kshetra": "magnetic field",
+    "gati ke niyam": "laws of motion", "gati ke niyam": "laws of motion", "vidyut kshetra": "electric field",
+    "gurutvakarshan bal": "gravitational force", "jeev vigyan": "biology", "bhautik vigyan": "physics",
+    "rasayan vigyan": "chemistry", "dviaghat samikaran": "quadratic equation", "dwighat samikaran": "quadratic equation",
+}
+_DS_PROPER = {"newton": "Newton", "newtons": "Newton's", "ohm": "Ohm", "ohms": "Ohm's", "faraday": "Faraday",
+              "faradays": "Faraday's", "lenz": "Lenz", "lenzs": "Lenz's", "coulomb": "Coulomb", "coulombs": "Coulomb's",
+              "kirchhoff": "Kirchhoff", "kirchhoffs": "Kirchhoff's", "bernoulli": "Bernoulli", "bernoullis": "Bernoulli's",
+              "mendel": "Mendel", "mendels": "Mendel's", "hooke": "Hooke", "hookes": "Hooke's", "pascal": "Pascal",
+              "pascals": "Pascal's", "archimedes": "Archimedes", "kepler": "Kepler", "keplers": "Kepler's", "bohr": "Bohr",
+              "gauss": "Gauss", "ampere": "Ampere", "hess": "Hess", "hesss": "Hess's", "raoult": "Raoult", "raoults": "Raoult's",
+              "markovnikov": "Markovnikov", "markovnikovs": "Markovnikov's", "pythagoras": "Pythagoras", "bayes": "Bayes",
+              "bayess": "Bayes'", "heron": "Heron", "herons": "Heron's", "euclid": "Euclid", "euclids": "Euclid's",
+              "ncert": "NCERT", "cbse": "CBSE", "icse": "ICSE", "jee": "JEE", "neet": "NEET", "dna": "DNA", "rna": "RNA",
+              "pcr": "PCR", "gdp": "GDP", "ph": "pH", "hcf": "HCF", "lcm": "LCM", "vsepr": "VSEPR"}
+
+
+def _ds_parse_table(text):
+    out = []
+    for line in text.strip().splitlines():
+        if "|" in line:
+            head, items = line.split("|", 1)
+            out.append((head.strip(), [x.strip() for x in items.split(";") if x.strip()]))
+    return out
+
+
+def _ds_words(text):
+    return re.findall(r"[a-z]+", text.lower())
+
+
+def _ds_stem(w):
+    for suf in ("es", "s"):
+        if len(w) > 4 and w.endswith(suf):
+            return w[:-len(suf)]
+    return w
+
+
+def _is_subseq(a, b):
+    it = iter(b)
+    return all(ch in it for ch in a)
+
+
+def ds_osa(a, b, limit):
+    """Edit distance (insert, delete, replace, swap of neighbours); limit+1 when above the limit."""
+    if abs(len(a) - len(b)) > limit:
+        return limit + 1
+    prev2, prev = None, list(range(len(b) + 1))
+    for i in range(1, len(a) + 1):
+        cur = [i] + [0] * len(b)
+        for j in range(1, len(b) + 1):
+            c = 0 if a[i - 1] == b[j - 1] else 1
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + c)
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                cur[j] = min(cur[j], prev2[j - 2] + 1)
+        prev2, prev = prev, cur
+        if min(cur) > limit:
+            return limit + 1
+    return prev[-1]
+
+
+_DS_ENGLISH_NEAR = frozenset("""
+abampere abase abatement abcoulomb abdicator abduction abductor abide ablation ablative able ablution abnormal
+abnormality aboard abode abortion abound abreaction abridge absolution absorptive acarology accelerator
+acclimate accretion achromatic acicular acnode acrid acrobatic across actin actinide actinon actinopod
+actuation adaption addiction additional additive adduction adductor adherent adjective adjunction admixture
+adoption adoration adscription adsorptive adulation aeration aerobatic aerography aerology aerometer aerometry
+aeron aeroscope aerosphere aether affect affection affections affective affusion afield afire aggression agio
+agrology aground aide akene alack alae alate alchemical alcoholic alcoholism alga algal algebraic algorism
+algorithmic alight alikeness alkahest alkalies alkalify alkaline alkalize alkaloid alkanet allative allee
+allege allotropic allotropy aloha along alternation alternative alum amass ambition amice amid amie amigo
+amitoses amitosis ammine ammoniac ammoniate ammonic ammonify ammonite ammonium amnio amorality amperage
+amputation anabatic analysis anatomic androgen anergy angle angler angulate anile anim anima animalism
+animalist anise annular anole anthem anthology antibiosis antigenic antihero antilogy antimitotic antimony
+antinode antinomy antipode antipodes antler aperiodic aplacental applicative applicator aptitude arbitral
+areal areca arena aria arid arithmetical aromatize arras asexual aside aslope asocial aspersion aspiration
+aspiring assistance assonance aster asternal astigmia astr astrologer astrologic astronomy astrosphere
+asymptotic athematic atmometer atmospheric atomy atonalism atonic atop attitude atwitter auction auctorial
+audition authorial automatic aviation avid avulsion axillary axiology axiomatic azeotrope azide azine babe
+bacillary back bacterial bacterin bacteriol bacterium bacteroid bade bake bale ball band bane barbital bard
+bare baric baroscope bash basil basin bask bass bast baste batch bate bath baths battement batter bean beard
+beast beat beatitude beet befriend belated bell belt bema bend bent benzine beset besot betta beverage
+bicarbonate bichloride biconcave biconvex bield bight bigot bijection bilection bilinear bimolecular bind
+binding bine binominal biog biography biol biologic biometric biometry bionic bionomics biospheric biota
+biquadratic bisection bisectrix bisexual bistoury bisulfate bitt bivalent blank blase blate blight blinding
+bloc blocky blog blond bloody bloom bloop blot bluffer boar boarding boart boast bock bode bold bole bolection
+bolometer bone boned bong bonk bonus bony boor boot border bound bounden bounder bower boxy branks bree
+breeding bride bridged bridle brights brock brood brooding bryology budge budgeted buffet buhr bund bunny
+busing bust byproduct cabalist cable cacology caducity cain calamity calculation calculous calender calf
+califate calk calla calm caloric calorimeter calx came campsite cane cannot cannular cantering canticle
+cantorial capacious capacitate capacities capillarity capitulary capper carambola carbamate carbohydrate
+carbolated carbolic carbonades carbonado carbonation carbonic carbonize carbonyl carboy cardoon carinate carl
+carnation carnet carronade carrot carton cartoonish cartoonist cartoony carve case casebook catabasis
+cataclysm catalase catalyses catalytic catalyze cataplasm catch cate catenoid cater cathodal cathodic cathouse
+cation caul caulicle cave cavitation ceil celebrate celerity celibate cella cellmate cello cellulite celluloid
+cellulosic cellulous celt cementation cementum cerebritis cerement cerography cerotype cert certification cess
+cessation cetology chair chance chandelier changed changer chanter chapiter chapping chard chare charged
+charger charter chatter cheat chemisorb chemosphere chess chin chipping chlorate chloridic chlorine chlorite
+chop chopping choral chore chromatic chromatograph chromatographic chromoplast chromosomal chunter cine
+cinematic circlet circuitous circuitry circuity circulate circulator cire cist citation citrate civic clack
+clarification clash clasp classifications classy clastic clement clerical clever climatic cline clit clock
+clog clone clopping coaction coalition coalitional coast coble code coeducation coenzyme coequality
+coevolution cognitional cogon coherence coherency coke colander colatitude cole colic coll collation
+collection colligate collimate collisional collodion colloidal collusion cologarithm colon colonialist
+colorant colorful colorization colorize combinative come comedian comedo comely comic community commuter
+compelling compensation compilation compiler compleat complect complete completion completist complexion
+complicity complotting composer compositor composure compounded compute computing conation conceit conceive
+conception concern concerted concerto concinnity concision conclave concoction concrete condemnation condition
+conditioned conditioner conductance conductive confection configurational configurative conflation cong
+congestion congruence congruency conk conn connection connectivity connector cons consecration consecution
+conservational conservatism conservative conservator consonant constancy constantan consternation constipation
+constitutional constitutions constitutive constraint construal consultant cont contactor conte contempt
+contention contestant contiguity contingent continuate contrail convectional convector convention conversation
+converse convert convey conviction cony coon coop coordinated coordinator coot cope copolymer copulation
+coralloid cord cordon core corelation corelative cork correction correlational correlative corrugation
+cortical cortisone cosigner cosmical coss cote cotenant coulter counted countered countess coupe coupler
+couplet courtier covalence covariance cove covenant coverage cower coze crank crapper crashing crass crate
+creation creative creativity creel cremation cress cricketer crime crocket crone cropping crosse crosswind
+croton croupous cruet crushing crustal cryostat crystallization cubeb cuber cubicle cuke culet cull cult
+cumber cunt curation cure curet curie currant currency curricle curse curt curved curvet curvy cute cuticula
+cuticulae cynic cytolysis cytoplasmic cytoplast cytosine dada daemonic dame dapper daring date datebook dater
+dato daunting deal dean dearth debating decaf decal decarbonate decelerator decimate decimation decimeter
+decision declaration decompound decoy decree decreeing decretory decurion decurrent dedicator deduction
+deductive deed defection deference deferential definitional definitive deflation deflection degrease
+degression deification dejection dekameter delay deletion dell deme democrat demography denature denitrate
+densify depiction deponent depressing depression deprive deprogramming deration deride derision derisive deriv
+derivational derogation deselection desperation detection determinacy determinate determinative determinist
+deuteron developmental deviating devolution devotion dhole diabetes diabetic dial dialectic dianetics diastase
+diatomic dichloride dichroscope dict dictation differentia differentiable differentiae differentiator
+diffidence diffusional digestible digestif digestions dight digression digressive dihydric dilation dilution
+dime dimension dimeter dimple dine dire direction directive director discoid discriminate discursion diseuse
+disherison disjoint dispense disperse dispersive dispersoid dissension dist distaste distinct distraction
+distrain distributional distributive distributor divalence divalent dive diversion divination diving
+divisional divisive divot divulsion doable dole dolorimetry domaine dome dominance dominate domination
+donation done dong dork dotation doting doubled doublet doublure doubly dower drafting dramatic drank dree
+drench dressing drive dropping dross drove duad ducal duel duet duffer dull duly duplication duplications
+duration dusty dynameter dynamic dynamical dynamicist dynamism dynamist dynamite earths earthy ease easement
+eater eave echinoid echt eclectic eclipse eclosion ecologic ecological economic economical economism economist
+economize ecosphere ectoplasm ectoplasmic eddo edgy edification education educations eduction effector
+efficient effusion egestion egocentricity egression ejection elasticize elastin elate elated elation election
+electret electrical electrician electrify electro electrocute electrojet electrolytic electrolyze
+electromagnet electromagnetism electronica electrophone electroplate electrostatics electrotype electrum
+elemental eleventh elevenths elicitation eliminator ellipsis elocution elope elopement elver emblements
+embryol emersion emission emoticon emotion emotional emphases employment emulation emulsify emulsive emulsoid
+encircle encounter encumber endoderm endoplasm endospore endosteum endotherm engin engineer enginery
+enharmonic enology ensphere enter entropic envelopment environmental envision epicycle epidemic epidermal
+epidermic epidermoid equality equilibrial equilibrist equitation eradication erection ergative ergativity
+ergonometric ergonomics erosional eruption escalope escapade escapee esker estrogen etcher ethereal ethnol
+ethology ethylene etiological etiology euchology euchromosome euplastic evaluation evection ever everyone
+eviction evocation evulsion exaction examination exception excessive exclamation excurrent excursion
+execration execratory exempla exemplary exemplum exercised exerciser exertion exocrine exorcise exorcism
+exorcist exosmosis exosphere exothermal expansile expansive expedient experimental experimenter expertise
+expiration expiratory expire explication exploration explosion expressive expressman expulsion extension
+extensity extermination external exudation fable faction factional factionalism factious factorize factory
+fail fair faitor fame famine fanny faraway farce fare farl fatalist fate fatter faux fave feal feat fecal
+federalese federalist federalize feed feel feet felicity fell fellation feme fenny fermentative ferocity fess
+fest fester feta fetal fetation fever fiction ficus fiend fife fight fila file fill filmy filo fils filtrate
+filtration filum fine finger finny fired firer firm firn fist fixation fixture fjeld flack flattering flax
+flection flee flex flight flippant flit flock flog flood flooring flopping flotation flowerily flub flue fluid
+fluidics foal fold foll foment fomentation fond fool foot footnote forced forceps ford fore forge fork formal
+formality forme formulaic formulary formulate formulated formulism forte fortuity fortunate found founded
+founding fractional fractious frae frank freeform freeware frenetic freq frequent fret fretwork frictional
+fridge froe frosting fruition frustule fucus full functional fundament fungo funky fusional gable gale gall
+galvanism galvanize gamb gamba gambling gamin gamine gaminess gammer gammy gamp gamy gape gaping gasometry
+gasses gastrology gate gathering gave gaze gazer gean geddit gelation gemination gemma gemology generic genet
+geneticist genie genotypic genre gent gentes genu genus geocentric geodetic geographer geographic geological
+geometer geometrical geometrid geometrize geosphere geothermal germinal germinator gestational gigameter
+ginger gist glaciation glancing gland glandes glans glass glazier glaziery gloaming globalization glowering
+glucoside glycogenic glycolyses gone gong goop gossiper gossipry gossipy gradation graduation grange
+granulation grapheme graphitic graphitize grate gratitude gratuity gravidity gravitas graviton gree grime
+grinding grivation gross ground group grove growths guardant gumma gunmetal gunny gustation gymnospermy
+gyroscope haaf habitude hail hair halation hale halftime hall halm halo halt hame hammerer hampered haole harl
+harmonica harmonicon harmonies harmonist harmonium harmonize hart hatch hate hater hatter haulm have head
+headstone heal healths healthy heap hear heard hearth hearty heath hectogram hector heed heel heft height
+heighten heir heliosphere hell heme hemicycle hemispheric hent hereditary hereon herewith hern hero heroin
+hesitance hesitation hierogram highlight highlighter hight hilarity hind hire hiss hist historic hither hive
+hoard hocus hoke hold holey holm holp hols holt holy home hone hong hood hook hooker hooky hoop hoot hope
+hopping hormonal horoscopy hortation hose hotelier hound hove humane hydrocarbonic hydrolyses hydrolytic
+hydromel hydroscope hygroscope hyperbole hyperbolic hypothalami hypothalamic iconic ideality ideational
+identified identify ideography idolization ileal illation illative illogical imide imine imit imitation
+immensity immixture immunize imperialist implication importer impression improbability improved improvident
+impudence impulsion impulsive impunity impurity imputation inaction incentive incoherent inconstant
+incoordinate incretion incubator inculcator incurrent incursion indention indican indicant indicate indication
+indicative indicatory indiction indictor indifference indigestive indign inductee induline industrialization
+ineducation inertial infection inference inferential infernal infinite infinity inflator inflection infliction
+informal ingenuity ingestion ingression ingrowth inhalation inhalator inharmonic inherent inheritances init
+initiate injection injector injunctive inline inoculator inordinate insectile insphere inspiration inspiratory
+instance instillation institution instrument instrumental insulate insulated insulation insulting integrable
+integrand integrant integrate integrations integrative integrator integrity intensify intensive interaction
+intercede interceptor intercity intercut interest interject interlay interment internat internee internet
+interrupt intersect intersex interval intervale interwar introjection intuition intuitive inulin invariance
+invective inventive invertase inverter involution iodic irate irisation ironic irradiation irrelative
+irreversibly irrigational isobarism isocline isolation isolator isomeric isomerize isometric isometry isotherm
+isotone isotopic isotopy isotropy issue iteration jactation jakes jarosite jean jell jess jest jester jive
+joker jokey jube judicator judicial juke junctional justiciary kame keel kegler ketene ketose keystone kine
+kinematic kinematical kinesics kingcraft kissogram kist knell knit laceration lack lactational lager lair
+lallation lame lament lamination lane lanthanide lapser lase lass lassitude last latch late latest lath laths
+latter laudation lavation lave lawn laxation layer leal lean leaser leaver lector lecturer leer leet lemme
+lend lenis leno lent leper levee level leverage levier levitation lice licit lief lien lifer lift ligan like
+liking lilt lime limitation limnetic limpid lineal lined linen linens liner ling linger lining link linn lino
+lint liny lionization lipoid lire lisp lite literate literator liven liver livid livre local locality location
+locational lock locomotive locomotor locum locust locution lode logarithmic logia login loment lone look loom
+loon loopy loos loot lope loser lost lotic lotion lotus loup love lover loving lower lowering lube lumber lune
+lungi lure lust lyric lyricism lyricist lysosomal lysosomes lysozyme mach magmatic magnesia magnesium
+magnetite magnetize magneton magnific malar male mall malt mamma mana mange mango mangy mania manna mannerism
+manta mantra mapper marcasite march marination masc maser mash mask massy mast master mate maternal mathematic
+mathematician matier mating matte mattress maturate mature maul maxillary maxim maximal mead meal meany meas
+measurement meat mechanic mechanician mechanics medal medial mediant mediation medic meed meet meioses
+melinite membranal memo mended mender mene menology menses menstruate menstruum mensural mental mentation mere
+meridian meristic mesic mess meta mete methadone methanol methodic meths metrology microbe microbic microbrew
+microbus microcode microcopy microscopic microscopy microsome microspore migration migrational mile mime mimes
+mine mineshaft minim minimal miosis mire miscount misnomer misology misplacement miss mission mist mistress
+mitochondrial mitochondrion mitoses mixology mneme moan mobility modal modality modem moderne modiolus
+modularity modulation modulations moisture moke mola molal mold moll molt moly momenta momentous monatomic
+monde mong monies monition monoatomic monocular monocyte monogenic monohydric monomial monophonic monophony
+monopode monopole monotone monotony monotype monotypic monsoonal monument mood moot mope morality morel
+morphologic mortality moss mote motel moth moths motility motioned moue mound mounter move movingly mower
+moxie mule mulley multiped multiplex multiplier multiply multitude multiuse munition mure muss mutational
+mutilation mutter mycology myological myth myths napper narration natation natch nates national nationalist
+nationality nationalize natter naturals nave neat necrology need negation negative negativity negatron nekton
+neological neral nescience ness nest nether neuronal neut neutral neutralization never newt next night
+nitration nitrite nobble node noes nomination none nonelastic nonfatal nonlegal nonlethal nonlinear nonmoral
+nonorganic normalcy normalize notarization notation notational note notion notional notwork noumenal novation
+nucellus nuclease nucleate nucleic nucleolar nucleoli numbered numbness nutation oases oasis oast oath oaths
+objective oblation observation obviation oecology oenology ohmmeter olive omentum omission oncology oogenetic
+oological oosphere opponent opposite oppression optic optician optimal optional orange orate ordinance
+ordinand ordinary ordination organelle organism organismic organist organization organize orgasmic origan
+original originate orogenic orography oscillate oscillatory oscitation osculation osteology ostosis otoscope
+overage overbore overborne overcome overdone overdose overfond overline overlong overrode overtake overtime
+overtire overtook overture oxidative oxidization oxime paction paid pail pain palate pall palliation pane
+panga pant panther papillary parabolae parabolic paradise paralysis parameter paranoia parasitic parasitize
+pare parentage pares parlance parr partible particle party paschal pase pass patch pate patent paternal path
+pathogenic paths patio patrology patter pave pavement peal pean peart peat peculation pedal pedology pedometer
+peel pelf penal pendular pendulous peninsular penology pension percentile pere periodical periotic permeation
+permitter permutational perspiration perspiratory pervious pest pester petrology phagocytic phase phasis
+phenolic phenom phenotypic phenyl phonol phonon phonoscope phonotypy photo photoelectrical photoelectron
+photog photom photonic photosynthesize photosynthetic phototype phycology physic physical physicist
+physiologic phytology piacular pice picot pictogram pictorial pimple pine pittance placation place placental
+plage plaint plait plan planer planet plangent plank plantation plastic plasticity plat plateful platen
+platitude platy plectron plectrum pliant plight plopping poetical poke poker polar polarity pole pollinator
+pollution polyglot polygonal polygyny polymerase polymeric polymerism polymerization polymerous polyzoan pome
+pomposity pond pone pong pood poof poop popularization pore porism pork portability porticoes poser
+postulation potability potation potentiate potentilla potion pound pounding powder prana prang prate
+precipitable precipitance precipitant precipitator precision prediction preelection premix preparative
+preparator pressing preview prevision priced pricey prick pricket pride prim primer primo primp prince
+principal principate principled prink privation prize proabortion proaction probabilism probabilist probation
+probational probe processed procession processor produce producer production productive prof professed
+profession progressionist progressist projection projective prole prolepses propagation property proportional
+propping prose protean protective proteinase protocol protonic protozoal protozoan protozoic prov provability
+proved proven provision pubertal publ publication puce puffer puke pule puller pullet pung pupillary puree
+purge purification purism purl purr purse purulent pyre pyrolysis pyrometer quadrantal quadrat quadrate
+quadrilateral quantize quartzite quintile quitrent quotation race radial radiance radiancy radiant radiational
+radiator radicand radio radioactivate radioman radium rage railer rake rale rall ramentum rance ranee rang
+ranger rangy rank rapacity rape raper rapier rapped rappee rappel rappen raptorial rare rascal rata rated
+ratel rater rath rathe ratifier rating ration rationale rationalism rationalist ratter rave raze reabsorption
+reactant realization realm ream reap rear rebel recaption recension receptive recharge reciprocate
+recombination recondensation recouple rector rectorial redaction rediscount redistillation redo redouble
+reductive reed reef reek reexchange refection refix refl reflecting reflectional reflective reflector
+refractional refractive refractor regal regiment regional register regressive regressor regulated regulation
+regulations rejection relate relater relational relativism relativist relativize relaxation released religion
+reluctance reluctivity remand remex remit remittance renal reparation reparations reparatory repeated repel
+repletion replicator repression repressive reprogramming repulsion reselection resistant resonant resonate
+resorption respirator rest restoration restrain restrike resupply rete retinite retorsion retraction
+retroaction retrusion revel revelation reversibly reversion revertible revulsion rial ribosomal rice ridge
+riel rife right rightism rightist righto rile rime rimple ringer riot ripper rite rive roble robot rode
+rogation rogations role romantic rood roof rook room roost rote round rounded roust rout rove rower rube ruble
+rude ruler ruminant rune runny ruse sable sacculus sagacity salability salacity sale salience saliency
+saltation saltus salty sample sanatory sanction sane sang sanserif sapience sapper sardonic sartorial sass
+sate satiable satiation saturate savant save scald scaled scaler scalp scaly scant scape scapular scare
+scatting scientistic scimitar scission scolding scone scop scope scorer scorn scrapper screamer scyphate seal
+searcher seascape seat seconder secretion secretor secretory section sectional sectioned sectoral sectored
+sectorial secularist secularity secularize secund sedation sedative sediment sedition seduction seductive
+seedy seek seel seem seen seep seer segmental segmentation segmented seine sejant selective selectman
+selectmen selector sell semination send sene separation septal sequelae serenity serf serology seta sett sever
+sexology shale shalt shattering sheathing shed shelf shell shelving shine ship shipping shit shocking shod
+shoe shoo shooting shore shortish shorty shot shrike side sight sigma signer significances significancy
+significant signification sike silt simile simitar simplex since sinew sing singe singular sinh sink sinker
+sinner sinology sinter sire site sitology situation size skipping skit slack slant slapping slat slate sled
+slid slight slim slip slipping sloe slog sloop slop slopping slops slot slowness slut slype smalt smatter
+smattering smell snapping snapshot snipping snit snog snore sociable sociably societal sociol sodality soke
+solar sole solenoidal solid solidi solidus solubilize soma sone sonic soot sopping sorbitol sore sorption
+sorptions soulmate sounding sower sparing sparling sparring spasticity specified spectral spectrochemistry
+speculum sped speedy spell spend spending sphene sphenoid spherule sphery spine spit splendid split spore
+sporting sprain sprang spreader spreeing sprig springe springy sprint sprung spurring squame squire stable
+staggard stain stale stanch stannary starchy starless starlight starlike starling starring statemented
+statesmen stationer stationery statistic statistical steamer steed steering stele stellular stemmata stenotype
+sterigma sterling stichometry stigmata stile sting stinger stirring stoichiometric stole stomatal stomatic
+stop stope stopping store stound straggle straggler straggly straighten strained strainer strait straiten
+strake strangle strapper streaker streambed streamlet stressed stressor striae striation strickle striction
+stricture stride strife striker striking stringed stringer stringy stripe strive stroke strong stropping
+structured strung stuttering stylet styli subjective subseries subspace substage sucrase suctorial suet suffer
+sufflate suffusion suit sulcate sulfatize sulfite sulfonate sulphonate sulphone sulphurate sunder sung sunny
+suppl supple supplication sure surfaced surjection surrounding suspensoid suspensor suspiration swale swapping
+swell swine swinger swore swound syllabic syllabism syllable syllabub synapsis syndicator syne synopses
+systemic tabla tablet taction tactless tale tall tame tamer tamperer tangency tapper tarnation tarriance taser
+tass tater tatter taxonomic teal teat technical technique tectonic teddy tegument telegraph telescopic
+telescopy telicity temperate tenement tens tense tensional tensioned tensity tentation terminable terminate
+termination terminus test tester testifier tether thane thee thermel thermodynamical thermodynamicist
+thermometry thermomotor thole thorough though threw throe thrombus ticktock tide tight tights tile timer
+timocracy tine tire titillation titivation titrate titter toast tocology tody toke tolar tole tome tonal
+tonality tone tong tonic toot toque toroidal torpid torquey torrid totality tower towering toxoid traction
+tractional tradition train trainer tramline trampler transaction transactor transcriptional transferal
+transferee transferor transferrer transfix transfixion transform transformed transitional transitive
+transitory translational translator transmigration transportation transporter trapezius trapper traveler
+trawler treas tree trekking trench trend trendily trendy tress trice tricycle trigonometrical trike trimeter
+trinomial trisector trough trove truculent tube tunny turbinal turbulence twister twitted twittery tyrosine
+udder ultimate ululation umber umpire unceasing unclear unconditional unction unending unfit unite unity
+universe unlit unloving unprogressive unrelated unsaturate unsexual unsocial unspecific unsphere upgrowth
+upspring urbanization urea urethane urological vacation vaccinate vaccinia vacillation vacillator vacuolar
+vair valance valiance valiancy validation vallation valorize valuable valuation variably variational
+variegation varus vary vase vastitude veal vectorization vehement velleity venation venosity veracity
+vermination vernation versification vest vexation vial vibration vibrational victor vide vilification
+villosity vindicator vindicatory vindictive vine vinosity violence vireo virology viscidity viscount viscounty
+vital vitiation vitrification vivification vocal vocation vocational volar vole volition voltameter
+voltammeter volubility volumeter volute volutes vortex vortical wade wader wafer wage wager waiter waitress
+waive wake wale wall wame wane ware waster watch waterage waters watery wavelengths waver wavy weal wealth
+wean weatherize weave weed well west wester wether whapping wheat whetstone whipping whole whop whopping
+whupping wield wife wight wimple wine wire wist withering witter wive woald woke wold wonk wood wore worm worn
+wort wound wove wrapper wrench xerography yammerer yapper yawmeter yaws yean yell yest yield ylem yodel yogic
+yoke york yule zapper zaratite zeal zest zeta zine zinger zone zoography zoological zoometry zygotene
+""".split())       # ordinary English words spelt like study words; never "corrected"
+
+
+def _ds_english(w):
+    """True for an ordinary English word that is spelt like a study word ('decline' ~ 'incline'): never 'corrected'."""
+    n = _DS_ENGLISH_NEAR
+    if w in n:
+        return True
+    for suf, add in (("ing", ""), ("ing", "e"), ("ed", ""), ("ed", "e"), ("es", ""), ("s", ""), ("ly", ""),
+                     ("er", ""), ("ers", ""), ("ies", "y"), ("ied", "y")):
+        if w.endswith(suf) and (w[:-len(suf)] + add) in n:
+            return True
+    return False
+
+
+def _ds_deletes(w, dist):
+    out = {w}
+    frontier = {w}
+    for _ in range(dist):
+        nxt = set()
+        for x in frontier:
+            for i in range(len(x)):
+                nxt.add(x[:i] + x[i + 1:])
+        out |= nxt
+        frontier = nxt
+    return out
+
+
+class DsSpell:
+    """Offline spelling help (SymSpell idea): finds the study word you most likely meant. It only ever corrects
+    TOWARDS study words (and towards distraction words, so those still count against a query) - it never invents
+    study meaning for an unknown word, and the corrected query still goes through the normal study filter."""
+
+    def __init__(self):
+        self.topics = []          # (subject, name, kind, words)
+        self.weight = {}
+        self.distract = set()
+        self._index = None
+        subj = set(_DS_SUBJECT) | set(_DS_CURRICULUM) | set(_DS_CURR_WEAK) | set(_DS_GENERIC_SUBJECT)
+        for p in _DS_PHRASES + _DS_CURR_PHRASES:
+            subj |= set(_ds_words(p))
+        for w in subj:
+            self.weight[w] = 2
+        for w in _DS_EXTRA_VOCAB:
+            self.weight.setdefault(w, 1)
+        for head, items in _ds_parse_table(_DS_CHAPTERS):
+            subject = head.split(" ", 2)[2] if head.count(" ") >= 2 else head
+            for it in items:
+                self.topics.append((head, it, "ncert", _ds_words(it)))
+        for head, items in _ds_parse_table(_DS_CONCEPTS):
+            for it in items:
+                self.topics.append((head, it, "concept", _ds_words(it)))
+        for _, name, _, words in self.topics:
+            for w in words:
+                self.weight[w] = max(self.weight.get(w, 0), 3)
+        for k, subs in _DS_SUBS.items():
+            for s in subs:
+                for w in _ds_words(s):
+                    self.weight[w] = max(self.weight.get(w, 0), 3)
+        for w in _DS_DISTRACT:
+            self.distract.add(w)
+        for p in _DS_DISTRACT_PHRASES:
+            self.distract |= set(_ds_words(p))
+        self.known = set(self.weight) | set(_DS_COMMON) | self.distract | set(_DS_HINGLISH) | set(_DS_PROPER)
+
+    # ---- index
+    def _build(self):
+        idx = {}
+        pool = [w for w in self.weight if len(w) >= 4] + [w for w in self.distract if len(w) >= 4]
+        for w in set(pool):
+            for d in _ds_deletes(w, 2):
+                idx.setdefault(d, set()).add(w)
+        self._index = idx
+
+    def is_known(self, w):
+        return (w in self.known or _ds_stem(w) in self.known or (w.endswith("'s") and w[:-2] in self.known)
+                or _ds_english(w))
+
+    def prefix_of_known(self, w):
+        return any(k.startswith(w) for k in self.known if len(k) > len(w))
+
+    def lookup(self, tok):
+        """-> (word, distance) or None"""
+        n = len(tok)
+        if n < 4:
+            return None
+        limit = 1 if n <= 7 else 2
+        if self._index is None:
+            self._build()
+        cands = set()
+        for d in _ds_deletes(tok, limit):
+            cands |= self._index.get(d, set())
+        def kind(c):                              # how the typo most likely happened (a missing letter is the commonest)
+            if len(c) > len(tok) and _is_subseq(tok, c):
+                return 0
+            if len(c) == len(tok):
+                return 1 if sorted(c) == sorted(tok) else 2
+            return 3
+        best = []
+        for c in cands:
+            dist = ds_osa(tok, c, limit)
+            if dist <= limit:
+                best.append((dist, kind(c), -self.weight.get(c, 0), c))
+        if not best:
+            return None
+        best.sort()
+        d0, k0, w0, c0 = best[0]
+        ties = [b for b in best if b[:3] == (d0, k0, w0)]
+        if len(ties) > 1 and len({t[3] for t in ties}) > 1:
+            return None                       # two equally likely words: do not guess
+        return c0, d0
+
+    # ---- text
+    def fix(self, text, keep_last=False):
+        """-> (fixed text, changed?)   keep_last: the last word may still be being typed (suggestions)."""
+        low = (text or "").lower().replace("’", "'")
+        for src, dst in _DS_HINGLISH_PHRASES.items():
+            low = re.sub(r"\b" + src + r"\b", dst, low)
+        chunks = low.split()
+        res = []
+        for i, ch in enumerate(chunks):
+            m = re.fullmatch(r"([^a-z0-9]*)([a-z]+(?:'s)?)([^a-z0-9]*)", ch)
+            if not m:
+                res.append(ch)
+                continue
+            pre, core, post = m.groups()
+            base = core[:-2] if core.endswith("'s") else core
+            if keep_last and i == len(chunks) - 1 and not post and self.prefix_of_known(base):
+                res.append(ch)                         # still being typed
+                continue
+            if base in _DS_HINGLISH:
+                res.append(pre + _DS_HINGLISH[base] + post)
+                continue
+            if self.is_known(base):
+                res.append(ch)
+                continue
+            hit = self.lookup(base)
+            res.append(pre + (hit[0] + ("'s" if core.endswith("'s") else "") if hit else core) + post)
+        # joined or split words
+        out, i = [], 0
+        while i < len(res):
+            w = res[i]
+            bare = re.sub(r"[^a-z]", "", w)
+            nxt = re.sub(r"[^a-z]", "", res[i + 1]) if i + 1 < len(res) else ""
+            if nxt and bare and not (keep_last and i + 1 == len(res) - 1) and len(bare) + len(nxt) >= 8 and (
+                    not self.is_known(bare) or not self.is_known(nxt) or (bare + nxt) in self.weight):
+                joined = bare + nxt
+                if joined in self.weight or self.is_known(joined):
+                    out.append(joined)
+                    i += 2
+                    continue
+                hit = self.lookup(joined)
+                if hit and hit[1] <= 1 and (not self.is_known(bare) or not self.is_known(nxt)):
+                    out.append(hit[0])
+                    i += 2
+                    continue
+            if bare and len(bare) >= 8 and not self.is_known(bare) and w == bare:
+                for k in range(3, len(bare) - 2):
+                    x, y = bare[:k], bare[k:]
+                    if self.is_known(x) and self.is_known(y) and (x in self.weight or y in self.weight):
+                        out.append(x)
+                        out.append(y)
+                        break
+                else:
+                    out.append(w)
+                i += 1
+                continue
+            out.append(w)
+            i += 1
+        fixed = " ".join(out)
+        norm = re.sub(r"\s+", " ", (text or "").lower().replace("’", "'")).strip()
+        return fixed, fixed != norm
+
+    @staticmethod
+    def pretty(text):
+        out = []
+        for w in (text or "").split():
+            m = re.fullmatch(r"([^a-z]*)([a-z]+(?:'s)?)([^a-z]*)", w)
+            if m:
+                pre, core, post = m.groups()
+                out.append(pre + _DS_PROPER.get(core.replace("'", ""), core) + post)
+            else:
+                out.append(w)
+        s = " ".join(out)
+        return s[:1].upper() + s[1:] if s else s
+
+
+_DS_CONCEPT_PHRASES = []
+for _h, _items in _ds_parse_table(_DS_CONCEPTS):
+    for _n in _items:
+        _p = _n.lower()
+        _DS_CONCEPT_PHRASES += [_p, _p.replace("'s", "s")]
+for _subs in _DS_SUBS.values():
+    for _n in _subs:
+        _p = _n.lower()
+        _DS_CONCEPT_PHRASES += [_p, _p.replace("'s", "s")]
+_DS_GENERIC_EXTRA = set("""application applications properties structure distribution constant expression variable identity
+percentage fraction magnitude average multiple budget network product factor integer decimal mixture element substance
+vitamin vitamins protein proteins minerals mineral metals origin normal gradient degree surface volume radius diameter
+similar increasing decreasing poverty monopoly unemployment proportion ammonia methane ethane ethene ethyne ethanol
+phenol ether ester amide oxide chloride nitrate sulphate sulfate carbonate hydroxide recursion database string array loop
+principle theory introduction""".split())
+_DS_SPECIFIC = [w for w in _DS_EXTRA_VOCAB if len(w) >= 6 and w not in _DS_GENERIC_EXTRA] + [
+    "quadrilateral", "quadrilaterals", "locomotion", "movement of body"]
+_RX_SUBJECT = _ds_rx(_DS_SUBJECT + _DS_SPECIFIC, _DS_PHRASES + _DS_CONCEPT_PHRASES)
+_DS_SPELL = None
+
+
+def ds_speller():
+    global _DS_SPELL
+    if _DS_SPELL is None:
+        _DS_SPELL = DsSpell()
+    return _DS_SPELL
+
+
+_DS_STOP = set("a an the of in on at to for from by with and or is are what how why explain give solve find about class meaning".split())
+
+
+class DsSuggest:
+    """Instant, local suggestions: spelling fix, topics, NCERT chapters, question forms, related topics, history."""
+
+    def __init__(self, spell=None):
+        self.sp = spell or ds_speller()
+        self.entries = []
+        for head, name, kind, words in self.sp.topics:
+            self.entries.append({"head": head, "name": name, "kind": kind, "words": [_ds_stem(w) for w in words],
+                                 "subject": head.split()[-1] if kind == "ncert" else head})
+
+    def _match(self, toks):
+        out = []
+        for e in self.entries:
+            sc = 0
+            for t in toks:
+                st = _ds_stem(t)
+                if st in e["words"]:
+                    sc += 3
+                elif any(w.startswith(st) for w in e["words"]):
+                    sc += 2
+                else:
+                    sc = -1
+                    break
+            if sc > 0:
+                if e["kind"] == "concept":
+                    sc += 1
+                out.append((sc - 0.01 * len(e["words"]), e))
+        out.sort(key=lambda x: -x[0])
+        return [e for _, e in out]
+
+    def suggest(self, text, history=(), limit=10):
+        text = (text or "").strip()
+        res, seen = [], set()
+
+        def add(t, kind, subject=""):
+            k = t.lower()
+            if t and k not in seen and len(res) < limit:
+                seen.add(k)
+                res.append({"text": t, "kind": kind, "subject": subject})
+        if not text:
+            for h in list(history)[:6]:
+                add(h, "history")
+            for t in ("Explain Newton's laws of motion", "Difference between mitosis and meiosis", "Quadratic formula derivation",
+                      "NCERT Class 11 Chemistry Chapter 2"):
+                add(t, "question")
+            return res
+        fixed, changed = self.sp.fix(text, keep_last=True)
+        if changed:
+            add(DsSpell.pretty(fixed), "fix")
+        toks = [t for t in _ds_words(fixed) if t not in _DS_STOP]
+        low = fixed.lower()
+        for h in history:
+            if toks and all(any(w.startswith(_ds_stem(t)) for w in _ds_words(h)) for t in toks):
+                add(h, "history")
+                if sum(1 for r in res if r["kind"] == "history") >= 2:
+                    break
+        if not toks:
+            for t in ("Explain Newton's laws of motion", "Explain photosynthesis", "Explain the quadratic formula"):
+                if low.startswith(("explain", "what", "why", "how")):
+                    add(t, "question")
+            return res
+        for t in toks:
+            for key, subs in _DS_SUBS.items():
+                if _ds_stem(t) == key or (len(t) >= 4 and key.startswith(t)):
+                    for s in subs:
+                        add(s, "topic")
+        matches = self._match(toks)
+        for e in matches[:4]:
+            if e["kind"] == "ncert":
+                add(f"{e['name']} - NCERT {e['head']}", "ncert", e["subject"])
+            else:
+                add(e["name"], "topic", e["subject"])
+        if matches:
+            e = matches[0]
+            n, subj = e["name"], e["subject"]
+            for other in matches[1:]:
+                if other["subject"] == subj and other["name"] != n and other["name"].lower() not in seen:
+                    add(other["name"], "related", subj)
+                    break
+            add(f"Explain {n}", "question", subj)
+            if subj in ("Physics", "Chemistry", "Maths"):
+                add(f"{n} derivation", "question", subj)
+                add(f"{n} numericals with solutions", "question", subj)
+            add(f"NCERT explanation of {n}", "question", subj)
+            if subj in ("Physics", "Biology"):
+                add(f"Applications of {n}", "question", subj)
+            for a, b in _DS_PAIRS:
+                aw = [_ds_stem(w) for w in _ds_words(a)]
+                bw = [_ds_stem(w) for w in _ds_words(b)]
+                if all(w in e["words"] for w in aw) or all(w in e["words"] for w in bw):
+                    add(f"Difference between {a} and {b}", "question", subj)
+                    break
+        else:
+            for a, b in _DS_PAIRS:
+                if all(_ds_stem(t) in _ds_words(a + " " + b) or any(w.startswith(t) for w in _ds_words(a + " " + b)) for t in toks):
+                    add(f"Difference between {a} and {b}", "question")
+                    break
+        return res
 
 
 class DsBlocked(Exception):
@@ -3398,6 +4191,7 @@ class DoubtWeb:
         self.guard = guard
         self.fetch = fetch or ds_fetch
         self.videos = collections.OrderedDict()      # approved video id -> {"title","channel"}
+        self.sug = None
         self.pages_seen = 0
 
     # ---- helpers
@@ -3431,10 +4225,22 @@ class DoubtWeb:
         p.feed(self._get_text("https://www.bing.com/search?q=" + urllib.parse.quote(q) + "&setlang=en-IN"))
         return [i for i in p.items if i["url"]]
 
+    BADGES = (("ncert.nic.in", "NCERT"), ("ncert.gov.in", "NCERT"), ("wikipedia.org", "Wikipedia"),
+              ("khanacademy.org", "Khan Academy"), ("byjus.com", "BYJU'S"), ("vedantu.com", "Vedantu"),
+              ("pw.live", "Physics Wallah"), ("physicswallah.live", "Physics Wallah"), ("nptel.ac.in", "NPTEL"),
+              ("britannica.com", "Britannica"), ("openstax.org", "OpenStax"), ("libretexts.org", "LibreTexts"))
+
+    def _gate(self, q):
+        info = self.guard.analyze(q)
+        if not info["ok"]:
+            return None, {"blocked": True, "msg": DS_MSG, "hint": DS_HINT}
+        return info, None
+
     def search_web(self, q):
-        ok, q = self.guard.check_query(q)
-        if not ok:
-            return {"blocked": True, "msg": DS_MSG}
+        info, blocked = self._gate(q)
+        if blocked:
+            return blocked
+        q = info["query"]
         sites = "(site:ncert.nic.in OR site:wikipedia.org OR site:khanacademy.org OR site:byjus.com OR site:vedantu.com)"
         jobs = [lambda: self._wiki(q), lambda: self._ddg(q), lambda: self._ddg(f"{q} {sites}"),
                 lambda: self._bing(q)]
@@ -3444,45 +4250,58 @@ class DoubtWeb:
             futs = [ex.submit(j) for j in jobs]
             for f in futs:
                 try:
-                    raw.extend(f.result(timeout=30))
+                    items = f.result(timeout=30)
+                    for k, it in enumerate(items):
+                        it["rank"] = k
+                    raw.extend(items)
                 except Exception:
                     errs += 1
-        seen, res = set(), []
+        qt = [_ds_stem(t) for t in _ds_words(q) if t not in _DS_STOP and len(t) > 2]
+        best = {}
         for it in raw:
             u = it["url"].split("#")[0]
             title = re.sub(r"\s+", " ", it["title"]).strip()
             snip = re.sub(r"\s+", " ", it["snippet"]).strip()
-            if u in seen or not title or not self.guard.result_ok(u, title, snip):
+            if not title or not self.guard.result_ok(u, title, snip):
                 continue
-            seen.add(u)
-            a, d, _ = self.guard.score(f"{title} {snip}")
-            res.append({"url": u, "title": title, "snippet": snip[:260], "host": urllib.parse.urlparse(u).hostname, "_s": a})
-        res.sort(key=lambda r: -r["_s"])
+            host = urllib.parse.urlparse(u).hostname or ""
+            a_, d_, _ = self.guard.score(f"{title} {snip}")
+            tl = {_ds_stem(w) for w in _ds_words(title)}
+            sl_ = {_ds_stem(w) for w in _ds_words(snip)}
+            bonus = 3 if host.endswith(("ncert.nic.in", "ncert.gov.in", "nptel.ac.in")) else (
+                2 if not self.guard.is_general(host) else 1)
+            rel = (sum(3 for t in qt if t in tl) + sum(1 for t in qt if t in sl_ and t not in tl)
+                   + min(a_, 6) * 0.5 + bonus + 2.0 / (1 + it.get("rank", 0)))
+            if u in best:
+                best[u]["_s"] = max(best[u]["_s"], rel) + 1.0          # found by more than one search source
+                continue
+            badge = next((n for d, n in self.BADGES if host == d or host.endswith("." + d)), "")
+            best[u] = {"url": u, "title": title, "snippet": snip[:260], "host": host, "badge": badge, "_s": rel}
+        res = sorted(best.values(), key=lambda r: -r["_s"])
         for r in res:
             r.pop("_s", None)
-        out = {"blocked": False, "results": res[:12], "query": q}
+        out = {"blocked": False, "results": res[:12], "query": q, "display": info["display"],
+               "changed": info["changed"], "original": info["original"]}
         if not res:
             out["note"] = ("No study material found for this search." if errs < len(jobs)
                            else "Search is not reachable right now. Check the internet connection.")
         return out
 
     # ---- videos
-    def search_videos(self, q):
-        ok, q = self.guard.check_query(q)
-        if not ok:
-            return {"blocked": True, "msg": DS_MSG}
+    def _yt(self, q, exclude=None):
+        """Study videos for q (None when YouTube cannot be reached). Every kept video becomes playable."""
         url = "https://www.youtube.com/results?sp=EgIQAQ%253D%253D&search_query=" + urllib.parse.quote(q)
         try:
             text = self._get_text(url, {"Cookie": "CONSENT=PENDING+987; SOCS=CAI"})
         except Exception:
-            return {"blocked": False, "videos": [], "query": q, "note": "Video search is not reachable right now."}
+            return None
         data = ds_find_json(text, "ytInitialData")
         found = []
         _ds_walk(data, "videoRenderer", found)
         vids = []
         for v in found:
             vid = str(v.get("videoId", ""))
-            if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
+            if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid) or vid == exclude:
                 continue
             title = _ds_runs(v.get("title"))
             chan = _ds_runs(v.get("ownerText") or v.get("longBylineText"))
@@ -3501,10 +4320,36 @@ class DoubtWeb:
             self.videos.move_to_end(v["id"])
         while len(self.videos) > 400:
             self.videos.popitem(last=False)
-        out = {"blocked": False, "videos": vids, "query": q}
-        if not vids:
+        return vids
+
+    def search_videos(self, q):
+        info, blocked = self._gate(q)
+        if blocked:
+            return blocked
+        q = info["query"]
+        vids = self._yt(q)
+        out = {"blocked": False, "videos": vids or [], "query": q, "display": info["display"],
+               "changed": info["changed"], "original": info["original"]}
+        if vids is None:
+            out["note"] = "Video search is not reachable right now."
+        elif not vids:
             out["note"] = "No study videos found for this search."
         return out
+
+    def related(self, vid):
+        """More study videos about the video being watched - found and filtered here, not YouTube's own suggestions."""
+        meta = self.videos.get(vid)
+        if not meta:
+            return {"videos": []}
+        q = " ".join(re.split(r"[|\-\u2013\u2014:(\[#]", meta["title"])[0].split()[:8]).strip()
+        if len(q) < 4:
+            return {"videos": []}
+        return {"videos": (self._yt(q, exclude=vid) or [])[:8]}
+
+    def suggest(self, q, history=()):
+        if self.sug is None:
+            self.sug = DsSuggest()
+        return {"items": self.sug.suggest(q, list(history))}
 
     def video_ok(self, vid):
         return vid in self.videos
@@ -3528,7 +4373,7 @@ class DoubtWeb:
         sp = DsSanitizer(final, link, img, self.guard)
         sp.feed(data.decode(cs or "utf-8", "replace"))
         title, text, body = sp.result()
-        if self.guard.is_general(host) and not self.guard.verdict(f"{title} {text[:600]}"):
+        if not self.guard.page_ok(host, title, text):
             return "blocked", DS_MSG
         return "html", ds_page_html(title, body, final)
 
@@ -3556,82 +4401,143 @@ DS_HTML = r"""<!doctype html><html><head><meta charset="utf-8"><title>Doubt Solv
 <style>
 *{box-sizing:border-box}html,body{height:100%;margin:0}
 body{background:#0e1117;color:#e6edf3;font:14px 'Segoe UI',Arial,sans-serif;display:flex;flex-direction:column}
-#top{display:flex;gap:10px;align-items:center;padding:10px 14px;background:#161b22;border-bottom:1px solid #30363d}
-#top b{font-size:15px;letter-spacing:.5px;color:#d29922}#top .tag{font-size:11px;color:#8b949e;border:1px solid #30363d;border-radius:999px;padding:2px 8px}
-#q{flex:1;background:#0d1117;border:1px solid #30363d;color:#e6edf3;border-radius:8px;padding:9px 12px;font-size:14px;outline:none}
-#q:focus{border-color:#4f8cff}button{background:#21262d;color:#e6edf3;border:1px solid #30363d;border-radius:8px;padding:8px 14px;cursor:pointer;font-size:13px}
+#top{display:flex;gap:10px;align-items:center;padding:10px 14px;background:#161b22;border-bottom:1px solid #30363d;position:relative}
+#top b{font-size:15px;letter-spacing:.5px;color:#d29922;white-space:nowrap}#top .tag{font-size:11px;color:#8b949e;border:1px solid #30363d;border-radius:999px;padding:2px 8px;white-space:nowrap}
+#qwrap{flex:1;position:relative}
+#q{width:100%;background:#0d1117;border:1px solid #30363d;color:#e6edf3;border-radius:8px;padding:9px 34px 9px 12px;font-size:14px;outline:none}
+#q:focus{border-color:#4f8cff}#clr{position:absolute;right:4px;top:4px;background:none;border:0;color:#8b949e;font-size:18px;padding:2px 8px;display:none}
+button{background:#21262d;color:#e6edf3;border:1px solid #30363d;border-radius:8px;padding:8px 14px;cursor:pointer;font-size:13px}
 button:hover{background:#30363d}button.go{background:#4f8cff;border-color:#4f8cff;color:#fff}button.exit{background:#da3633;border-color:#da3633;color:#fff}
-#tabs{display:flex;gap:6px;padding:8px 14px 0}#tabs button{border-radius:8px 8px 0 0}#tabs button.on{background:#4f8cff;border-color:#4f8cff;color:#fff}
-#msg{display:none;margin:10px 14px 0;padding:10px 14px;border-radius:8px;background:#3d1f1f;border:1px solid #da3633;color:#ffb4ae}
-#body{flex:1;display:flex;min-height:0;gap:0;margin-top:8px}
-#list{width:390px;min-width:300px;overflow:auto;border-right:1px solid #30363d;padding:8px 10px}
-#view{flex:1;position:relative;min-width:0;background:#0b0d14}
-iframe{border:0;width:100%;height:100%;display:none;background:#fff}
-#player{display:none;width:100%;height:100%;position:relative;background:#000}#player iframe{display:block;background:#000}
-#cover{display:none;position:absolute;inset:0;background:#0b0d14;color:#c9d1d9;align-items:center;justify-content:center;flex-direction:column;gap:10px;text-align:center;padding:20px}
+#dd{display:none;position:absolute;left:0;right:0;top:100%;margin-top:4px;background:#161b22;border:1px solid #30363d;border-radius:10px;z-index:20;max-height:360px;overflow:auto;box-shadow:0 8px 24px #0008}
+.sg{padding:8px 12px;display:flex;gap:10px;align-items:center;cursor:pointer}.sg:hover,.sg.on{background:#1f2a3d}
+.sg .k{font-size:10px;text-transform:uppercase;letter-spacing:.4px;color:#8b949e;border:1px solid #30363d;border-radius:5px;padding:1px 6px;min-width:62px;text-align:center}
+.sg .k.fix{color:#d29922;border-color:#d29922}.sg .k.ncert{color:#3fb950;border-color:#3fb950}.sg .k.history{color:#58a6ff;border-color:#58a6ff}
+#tabs{display:flex;gap:6px;padding:8px 14px 0;align-items:center}#tabs button{border-radius:8px 8px 0 0}#tabs button.on{background:#4f8cff;border-color:#4f8cff;color:#fff}
+#busy{display:none;width:16px;height:16px;border:2px solid #30363d;border-top-color:#4f8cff;border-radius:50%;animation:sp .7s linear infinite;margin-left:8px}@keyframes sp{to{transform:rotate(360deg)}}
+#fix{display:none;margin:8px 14px 0;color:#c9d1d9}#fix b{color:#e6edf3}#fix i{color:#8b949e}
+#msg{display:none;margin:10px 14px 0;padding:10px 14px;border-radius:8px;background:#3d1f1f;border:1px solid #da3633;color:#ffb4ae}#msg .hint{color:#e6b4ae;font-size:12px;margin-top:4px}
+#body{flex:1;display:flex;min-height:0;margin-top:8px}
+#list{width:400px;min-width:300px;overflow:auto;border-right:1px solid #30363d;padding:8px 10px}
+#view{flex:1;position:relative;min-width:0;background:#0b0d14;display:flex;flex-direction:column}
+#pf{border:0;width:100%;flex:1;display:none;background:#fff}
+#player{display:none;flex:1;flex-direction:column;min-height:0}#pbox{flex:1;position:relative;background:#000;min-height:0}#pbox iframe{border:0;width:100%;height:100%;display:block}
+#cover{display:none;position:absolute;left:0;top:0;right:0;bottom:0;background:#0b0d14;color:#c9d1d9;align-items:center;justify-content:center;flex-direction:column;gap:10px;text-align:center;padding:20px}
+#rel{height:128px;overflow-x:auto;display:flex;gap:10px;padding:8px 10px;border-top:1px solid #30363d;background:#0e1117}
+#rel .rc{width:170px;flex:none;cursor:pointer;font-size:11px}#rel img{width:170px;height:96px;object-fit:cover;border-radius:6px;background:#0d1117;display:block}
+#rel .rt{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;margin-top:2px}#rlab{padding:4px 10px 0;font-size:11px;color:#8b949e;background:#0e1117}
 .it{padding:10px;border:1px solid #30363d;border-radius:10px;margin-bottom:8px;cursor:pointer;background:#161b22}.it:hover{border-color:#4f8cff}
 .it .t{font-weight:600;margin-bottom:3px}.it .s{font-size:12px;color:#8b949e}.it .h{font-size:11px;color:#58a6ff;margin-top:4px}
+.badge{display:inline-block;font-size:10px;border:1px solid #3fb950;color:#3fb950;border-radius:5px;padding:0 5px;margin-left:6px}
 .vi{display:flex;gap:10px}.vi img{width:128px;height:72px;object-fit:cover;border-radius:6px;background:#0d1117;flex:none}
-.empty{color:#8b949e;padding:18px 8px;line-height:1.7}.empty code{background:#161b22;padding:1px 6px;border-radius:5px}
-.note{padding:10px;color:#8b949e}#foot{font-size:11px;color:#6e7681;padding:6px 14px;border-top:1px solid #30363d}
-.trust{color:#3fb950;font-size:11px}
+.empty{color:#8b949e;padding:14px 6px;line-height:1.7}.empty code{background:#161b22;padding:1px 6px;border-radius:5px}
+.chip{display:inline-block;background:#161b22;border:1px solid #30363d;border-radius:999px;padding:4px 11px;margin:3px 4px 3px 0;cursor:pointer;font-size:12px}.chip:hover{border-color:#4f8cff}
+.note{padding:10px;color:#8b949e}#foot{font-size:11px;color:#6e7681;padding:6px 14px;border-top:1px solid #30363d}.trust{color:#3fb950;font-size:11px}
 </style></head><body>
 <div id="top"><b>DOUBT SOLVING</b><span class="tag">study-only</span>
- <input id="q" placeholder="Ask an academic question, e.g. Explain electromagnetic induction" autocomplete="off">
- <button class="go" id="go">Search</button><button class="exit" id="exit">Exit Doubt Solving</button></div>
-<div id="tabs"><button id="tw" class="on">Study pages</button><button id="tv">Videos</button></div>
-<div id="msg"></div>
+ <div id="qwrap"><input id="q" placeholder="Ask an academic question, e.g. Explain electromagnetic induction" autocomplete="off" spellcheck="false"><button id="clr" title="Clear">&times;</button><div id="dd"></div></div>
+ <button class="go" id="go">Search</button><span id="busy"></span><button class="exit" id="exit">Exit Doubt Solving</button></div>
+<div id="fix"></div><div id="msg"></div>
+<div id="tabs"><button id="tw" class="on">Web results <span id="cw"></span></button><button id="tv">Videos <span id="cv"></span></button></div>
 <div id="body"><div id="list"></div>
  <div id="view"><iframe id="pf" sandbox="" referrerpolicy="no-referrer"></iframe>
-  <div id="player"><div id="cover"><div style="font-size:16px">Video finished</div><div>Search another doubt, or pick a video from the list.</div></div></div></div></div>
-<div id="foot">Only school/college study material is available here. Pages are shown as clean text and pictures; videos come from approved study searches only.</div>
+  <div id="player"><div id="pbox"><div id="cover"><div style="font-size:16px">Video finished</div><div>Search another doubt, or pick a video from the list.</div></div></div>
+   <div id="rlab">Related study videos</div><div id="rel"></div></div></div></div>
+<div id="foot">Only study material is available here. Pages are shown as clean text and pictures; videos come from approved study searches only. Spelling help works inside the app.</div>
 <script>
 var K=new URLSearchParams(location.search).get('k')||'';
 function $(i){return document.getElementById(i);}
-function api(p,qs){return fetch(p+'?k='+encodeURIComponent(K)+(qs?'&'+qs:'')).then(function(r){return r.json();});}
+function enc(s){return encodeURIComponent(s);}
+function api(p,qs){return fetch(p+'?k='+enc(K)+(qs?'&'+qs:'')).then(function(r){return r.json();});}
 function esc(s){var d=document.createElement('div');d.textContent=s==null?'':String(s);return d.innerHTML;}
-var tab='web',lastQ='',cur=null,pf=null,heard=false;
-function setTab(t){tab=t;$('tw').className=t==='web'?'on':'';$('tv').className=t==='vid'?'on':'';if(lastQ)run();else hint();}
-function hint(){$('list').innerHTML='<div class="empty"><b>What you can ask here</b><br>Concepts, derivations, numericals, NCERT lines and chapters, definitions, formulas.<br><br>'
- +'Try: <code>Explain Newton\'s laws of motion</code><br><code>Difference between mitosis and meiosis</code><br><code>Solve x^2 - 5x + 6 = 0</code><br>'
- +'<code>NCERT Class 11 Chemistry Chapter 2</code></div>';}
-function showMsg(t){var m=$('msg');m.textContent=t;m.style.display=t?'block':'none';}
-function showFrame(url){stopVideo();$('player').style.display='none';var f=$('pf');f.style.display='block';f.src='/ds/page?k='+encodeURIComponent(K)+'&u='+encodeURIComponent(url);}
+var tab='web',data={web:null,vid:null},cur=null,pf=null,heard=false,sug=[],sel=-1,dt=null,runId=0,sugId=0;
+var KIND={fix:'Did you mean',topic:'Topic',ncert:'NCERT',question:'Question',related:'Related',history:'Recent'};
+function showMsg(t,h){var m=$('msg');m.innerHTML=t?esc(t)+(h?'<div class="hint">'+esc(h)+'</div>':''):'';m.style.display=t?'block':'none';}
+function busy(on){$('busy').style.display=on?'inline-block':'none';}
+function thumb(id){return '/ds/img?k='+enc(K)+'&u='+enc('https://i.ytimg.com/vi/'+id+'/mqdefault.jpg');}
+/* ---- suggestions */
+function hideDd(){$('dd').style.display='none';sel=-1;}
+function drawDd(){
+ var dd=$('dd');if(!sug.length){hideDd();return;}var h='';
+ sug.forEach(function(s,i){h+='<div class="sg'+(i===sel?' on':'')+'" data-i="'+i+'"><span class="k '+esc(s.kind)+'">'+esc(KIND[s.kind]||s.kind)+'</span><span>'+esc(s.text)+'</span></div>';});
+ dd.innerHTML=h;dd.style.display='block';
+ Array.prototype.forEach.call(dd.querySelectorAll('.sg'),function(el){el.onmousedown=function(e){if(e.preventDefault)e.preventDefault();run(sug[+el.dataset.i].text);};});
+}
+function askSug(){
+ var q=$('q').value;$('clr').style.display=q?'block':'none';var id=++sugId;
+ api('/ds/suggest','q='+enc(q)).then(function(r){if(id!==sugId)return;sug=r.items||[];sel=-1;drawDd();}).catch(function(){});
+}
+/* ---- search */
+function counts(){$('cw').textContent=data.web&&data.web.results?'('+data.web.results.length+')':'';$('cv').textContent=data.vid&&data.vid.videos?'('+data.vid.videos.length+')':'';}
+function setTab(t){tab=t;$('tw').className=t==='web'?'on':'';$('tv').className=t==='vid'?'on':'';renderList();}
+function homeList(){
+ var l=$('list');l.innerHTML='<div class="empty"><b>What you can ask here</b><br>Concepts, derivations, numericals, NCERT lines and chapters, definitions, formulas. Spelling mistakes are fine.<br><br>Try: <code>newtons laws of moton</code> &nbsp; <code>diffrentiation</code> &nbsp; <code>Class 11 Chemistry Chapter 2</code></div><div id="hist"></div>';
+ api('/ds/hist').then(function(r){var it=r.items||[];if(!it.length)return;var h='<div class="empty"><b>Recent study searches</b> <a href="#" id="hclr" style="color:#58a6ff;font-size:12px">clear</a></div>';
+  it.forEach(function(x,i){h+='<span class="chip" data-i="'+i+'">'+esc(x)+'</span>';});$('hist').innerHTML=h;
+  Array.prototype.forEach.call($('hist').querySelectorAll('.chip'),function(el){el.onclick=function(){run(it[+el.dataset.i]);};});
+  $('hclr').onclick=function(e){if(e.preventDefault)e.preventDefault();api('/ds/histclear').then(function(){$('hist').innerHTML='';});};}).catch(function(){});
+}
+function renderList(){
+ var l=$('list'),h='',d=tab==='web'?data.web:data.vid;
+ if(!d){homeList();return;}
+ if(tab==='web'){(d.results||[]).forEach(function(x,i){h+='<div class="it" data-i="'+i+'"><div class="t">'+esc(x.title)+(x.badge?'<span class="badge">'+esc(x.badge)+'</span>':'')+'</div><div class="s">'+esc(x.snippet)+'</div><div class="h">'+esc(x.host)+'</div></div>';});}
+ else{(d.videos||[]).forEach(function(v,i){h+='<div class="it vi" data-i="'+i+'"><img src="'+thumb(v.id)+'" alt=""><div><div class="t">'+esc(v.title)+'</div><div class="s">'+esc(v.channel)+' &middot; '+esc(v.length)+(v.views?' &middot; '+esc(v.views):'')+'</div>'+(v.trusted?'<div class="trust">trusted study channel</div>':'')+'</div></div>';});}
+ if(!h)h='<div class="note">'+esc(d.note||'Nothing found.')+'</div>';
+ l.innerHTML=h;
+ Array.prototype.forEach.call(l.querySelectorAll('.it'),function(el){el.onclick=function(){var i=+el.dataset.i;if(tab==='web')showFrame(d.results[i].url);else playVideo(d.videos[i]);};});
+}
+function run(q){
+ if(q!=null)$('q').value=q;q=$('q').value.trim();if(!q)return;hideDd();showMsg('');$('fix').style.display='none';$('clr').style.display='block';
+ var id=++runId;busy(true);stopVideo();$('pf').style.display='none';$('player').style.display='none';$('list').innerHTML='<div class="note">Searching...</div>';
+ Promise.all([api('/ds/search','q='+enc(q)),api('/ds/yt','q='+enc(q))]).then(function(r){
+  if(id!==runId)return;busy(false);var w=r[0],v=r[1];
+  if(w.blocked&&v.blocked){data={web:null,vid:null};counts();$('list').innerHTML='';showMsg(w.msg,w.hint);return;}
+  data={web:w,vid:v};counts();var s=w.blocked?v:w;
+  if(s.changed){$('fix').innerHTML='Showing results for <b>'+esc(s.display)+'</b> <i>(you typed: '+esc(s.original)+')</i>';$('fix').style.display='block';}
+  renderList();
+ }).catch(function(){if(id!==runId)return;busy(false);$('list').innerHTML='';showMsg('Could not search right now.');});
+}
+/* ---- viewing */
+function showFrame(url){stopVideo();$('player').style.display='none';var f=$('pf');f.style.display='block';f.src='/ds/page?k='+enc(K)+'&u='+enc(url);}
 function stopVideo(){if(pf){pf.remove();pf=null;}cur=null;$('cover').style.display='none';}
-function run(){
- var q=$('q').value.trim();if(!q)return;lastQ=q;showMsg('');$('list').innerHTML='<div class="note">Searching...</div>';
- api(tab==='web'?'/ds/search':'/ds/yt','q='+encodeURIComponent(q)).then(function(r){
-  if(r.blocked){$('list').innerHTML='';showMsg(r.msg);return;}
-  var h='';
-  if(tab==='web'){(r.results||[]).forEach(function(x,i){h+='<div class="it" data-i="'+i+'"><div class="t">'+esc(x.title)+'</div><div class="s">'+esc(x.snippet)+'</div><div class="h">'+esc(x.host)+'</div></div>';});}
-  else{(r.videos||[]).forEach(function(v,i){h+='<div class="it vi" data-i="'+i+'"><img src="/ds/img?k='+encodeURIComponent(K)+'&u='+encodeURIComponent('https://i.ytimg.com/vi/'+v.id+'/mqdefault.jpg')+'" alt=""><div><div class="t">'+esc(v.title)+'</div><div class="s">'+esc(v.channel)+' &middot; '+esc(v.length)+(v.views?' &middot; '+esc(v.views):'')+'</div>'+(v.trusted?'<div class="trust">trusted study channel</div>':'')+'</div></div>';});}
-  if(!h)h='<div class="note">'+esc(r.note||'Nothing found.')+'</div>';
-  $('list').innerHTML=h;
-  Array.prototype.forEach.call($('list').querySelectorAll('.it'),function(el){el.onclick=function(){var i=+el.dataset.i;if(tab==='web')showFrame(r.results[i].url);else playVideo(r.videos[i]);};});
- }).catch(function(){$('list').innerHTML='';showMsg('Could not search right now.');});
+function loadRelated(id){
+ $('rel').innerHTML='';
+ api('/ds/related','v='+enc(id)).then(function(r){var vs=r.videos||[];if(cur!==id)return;var h='';
+  vs.forEach(function(v,i){h+='<div class="rc" data-i="'+i+'"><img src="'+thumb(v.id)+'" alt=""><div class="rt">'+esc(v.title)+'</div></div>';});
+  $('rel').innerHTML=h||'<div class="note">No related study videos.</div>';
+  Array.prototype.forEach.call($('rel').querySelectorAll('.rc'),function(el){el.onclick=function(){playVideo(vs[+el.dataset.i]);};});}).catch(function(){});
 }
 function playVideo(v){
- var f=$('pf');f.style.display='none';f.src='about:blank';$('player').style.display='block';stopVideo();cur=v.id;heard=false;
+ var f=$('pf');f.style.display='none';f.src='about:blank';$('player').style.display='flex';stopVideo();cur=v.id;heard=false;
  pf=document.createElement('iframe');pf.setAttribute('sandbox','allow-scripts allow-same-origin allow-presentation');
  pf.setAttribute('allow','autoplay; fullscreen; encrypted-media');pf.allowFullscreen=true;
- pf.src='https://www.youtube-nocookie.com/embed/'+v.id+'?rel=0&modestbranding=1&iv_load_policy=3&playsinline=1&autoplay=1&enablejsapi=1&origin='+encodeURIComponent(location.origin);
- pf.onload=function(){listen();};$('player').appendChild(pf);
+ pf.src='https://www.youtube-nocookie.com/embed/'+v.id+'?rel=0&modestbranding=1&iv_load_policy=3&playsinline=1&autoplay=1&enablejsapi=1&origin='+enc(location.origin);
+ pf.onload=function(){listen();};$('pbox').appendChild(pf);loadRelated(v.id);
 }
 function listen(){try{if(pf&&pf.contentWindow)pf.contentWindow.postMessage(JSON.stringify({event:'listening',id:1,channel:'widget'}),'*');}catch(e){}}
 setInterval(function(){if(pf&&!heard)listen();},700);
 window.addEventListener('message',function(ev){
  if(!pf||ev.source!==pf.contentWindow)return;var d;try{d=JSON.parse(ev.data);}catch(e){return;}
- heard=true;var info=d.info||{};
- var vid=info.videoData&&info.videoData.video_id;
- if(vid&&cur&&vid!==cur){api('/ds/vcheck','v='+encodeURIComponent(vid)).then(function(r){
+ heard=true;var info=d.info||{};var vid=info.videoData&&info.videoData.video_id;
+ if(vid&&cur&&vid!==cur){api('/ds/vcheck','v='+enc(vid)).then(function(r){
    if(r.ok){cur=vid;}else{pf.contentWindow.postMessage(JSON.stringify({event:'command',func:'loadVideoById',args:[cur]}),'*');showMsg('Only videos from your study search can play here.');}});}
  if(info.playerState===0){$('cover').style.display='flex';}
  if(info.playerState===1||info.playerState===3){$('cover').style.display='none';}
 });
-$('go').onclick=run;$('q').addEventListener('keydown',function(e){if(e.key==='Enter')run();});
+/* ---- wiring */
+function clearAll(){$('q').value='';$('clr').style.display='none';runId++;busy(false);showMsg('');$('fix').style.display='none';data={web:null,vid:null};counts();stopVideo();$('pf').style.display='none';$('player').style.display='none';hideDd();homeList();}
+$('go').onclick=function(){run();};$('clr').onclick=clearAll;
+$('q').addEventListener('input',function(){clearTimeout(dt);dt=setTimeout(askSug,60);});
+$('q').addEventListener('focus',askSug);
+$('q').addEventListener('keydown',function(e){
+ if(e.key==='ArrowDown'&&sug.length){sel=(sel+1)%sug.length;drawDd();if(e.preventDefault)e.preventDefault();}
+ else if(e.key==='ArrowUp'&&sug.length){sel=sel<=0?sug.length-1:sel-1;drawDd();if(e.preventDefault)e.preventDefault();}
+ else if(e.key==='Enter'){if(sel>=0&&sug[sel])run(sug[sel].text);else run();}
+ else if(e.key==='Escape'){hideDd();}
+});
+document.addEventListener('click',function(e){if(!e.target||!e.target.closest||!e.target.closest('#qwrap'))hideDd();});
 $('tw').onclick=function(){setTab('web');};$('tv').onclick=function(){setTab('vid');};
 $('exit').onclick=function(){stopVideo();if(parent&&parent.closeDs)parent.closeDs();};
-hint();$('q').focus();
+homeList();$('q').focus();
 </script></body></html>"""
 
 
@@ -3712,7 +4618,19 @@ class LectureServer:
                                                    "connect-src 'self'; frame-src 'self' https://www.youtube-nocookie.com; "
                                                    "form-action 'none'; base-uri 'none'"})
                 if path == "/ds/search":
-                    return self._json(srv.ds.search_web(first("q")))
+                    r = srv.ds.search_web(first("q"))
+                    if not r.get("blocked") and r.get("results"):
+                        a.q_cmds.put(("dshist", r["display"]))
+                    return self._json(r)
+                if path == "/ds/suggest":
+                    return self._json(srv.ds.suggest(first("q"), a.data["settings"].get("ds_hist", [])))
+                if path == "/ds/related":
+                    return self._json(srv.ds.related(first("v")))
+                if path == "/ds/hist":
+                    return self._json({"items": list(a.data["settings"].get("ds_hist", []))[:12]})
+                if path == "/ds/histclear":
+                    a.q_cmds.put(("dshistclear",))
+                    return self._json({"ok": True})
                 if path == "/ds/yt":
                     return self._json(srv.ds.search_videos(first("q")))
                 if path == "/ds/vcheck":
@@ -5611,6 +6529,14 @@ class App:
                     self.on_volume(c[2])
             elif isinstance(c, tuple) and c[0] == "invert":
                 self.set_invert(c[1])
+            elif isinstance(c, tuple) and c[0] == "dshist":
+                h = [x for x in self.data["settings"].get("ds_hist", []) if x.lower() != str(c[1]).lower()]
+                h.insert(0, str(c[1])[:200])
+                self.data["settings"]["ds_hist"] = h[:30]
+                save_data(self.data)
+            elif isinstance(c, tuple) and c[0] == "dshistclear":
+                self.data["settings"]["ds_hist"] = []
+                save_data(self.data)
             elif isinstance(c, tuple) and c[0] == "dsack":
                 self.ds_pending = False
             elif isinstance(c, tuple) and c[0] == "pdfadd":

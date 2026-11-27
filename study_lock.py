@@ -11,6 +11,13 @@ Video speed 0.5x-3x with configurable shortcuts. The sidebar 'Update' button upd
 Scientific calculator (sidebar page, lock screen and study room) and a laser pointer in the PDF reader.
 Plus stopwatch, daily hours, streaks and a 14-day chart.
 
+Two operating modes (sidebar, MODE):
+  * Tapasya   : the strict mode - full-screen lock, key blocking, no early exit (as before).
+  * Sangharsh : normal mode - no lock, no key blocking, no full-screen takeover. You can use the
+                computer freely. You can switch Sangharsh -> Tapasya during a session, never the
+                other way round (a running Tapasya session cannot be unlocked).
+'Invert colors' (sidebar and lock screen) flips the whole interface between dark and light.
+
 Needs Python 3.9+ (Windows). The study room uses 'pywebview' (Edge WebView2) and 'pymupdf'
 (PDF engine); the GitHub build installs both for you.
 Run:  pythonw study_lock.py
@@ -38,23 +45,69 @@ except Exception:
     BUILD_ID = "dev"
 STREAK_MIN_MINUTES = 30          # a day counts for the streak after this much study
 
-# ----------------------------------------------------------------- theme
-BG       = "#0d1117"
-SIDEBAR  = "#010409"
-SURFACE  = "#161b22"
-SURFACE2 = "#21262d"
-BORDER   = "#30363d"
-TRACK    = "#262c36"
-TEXT     = "#e6edf3"
-MUTED    = "#8b949e"
-ACC      = "#4f8cff"      # self study
-ACC_H    = "#6ea0ff"
-VIOLET   = "#a371f7"      # lecture
-GOOD     = "#3fb950"
-WARN     = "#d29922"
-DANGER   = "#f85149"
-LOCK_BG  = "#010409"
-FONT     = "Segoe UI"
+# ----------------------------------------------------------------- theme (dark / inverted = light)
+FONT = "Segoe UI"
+THEMES = {
+    "dark": {
+        "BG": "#0d1117", "SIDEBAR": "#010409", "SURFACE": "#161b22", "SURFACE2": "#21262d",
+        "BORDER": "#30363d", "TRACK": "#262c36", "TEXT": "#e6edf3", "MUTED": "#8b949e",
+        "ACC": "#4f8cff", "ACC_H": "#6ea0ff", "VIOLET": "#a371f7", "GOOD": "#3fb950",
+        "WARN": "#d29922", "DANGER": "#f85149", "LOCK_BG": "#010409",
+        "DIS_BG": "#1b2028", "DIS_FG": "#5b626c",
+        "btn": {
+            "primary":   ("#4f8cff", "#ffffff", "#6ea0ff"),
+            "violet":    ("#a371f7", "#ffffff", "#b68cff"),
+            "secondary": ("#21262d", "#e6edf3", "#30363d"),
+            "danger":    ("#3d1417", "#f85149", "#59191d"),
+            "success":   ("#10361c", "#3fb950", "#17502a"),
+            "warn":      ("#3b2a08", "#d29922", "#563d0c"),
+        },
+    },
+    "light": {       # the inverted interface: lightness flipped, accents darkened so text stays readable
+        "BG": "#f0f3f6", "SIDEBAR": "#fbfcfd", "SURFACE": "#e6eaee", "SURFACE2": "#d8dee4",
+        "BORDER": "#c4ccd4", "TRACK": "#d0d7de", "TEXT": "#1f2328", "MUTED": "#57606a",
+        "ACC": "#1a5fd0", "ACC_H": "#2f74e6", "VIOLET": "#7c3aed", "GOOD": "#1a7f37",
+        "WARN": "#9a6700", "DANGER": "#cf222e", "LOCK_BG": "#fbfcfd",
+        "DIS_BG": "#e1e6eb", "DIS_FG": "#8c959f",
+        "btn": {
+            "primary":   ("#1a5fd0", "#ffffff", "#2f74e6"),
+            "violet":    ("#7c3aed", "#ffffff", "#8b5cf6"),
+            "secondary": ("#d8dee4", "#1f2328", "#c4ccd4"),
+            "danger":    ("#ffd8d3", "#cf222e", "#ffc1ba"),
+            "success":   ("#c8f0d2", "#1a7f37", "#aee6bc"),
+            "warn":      ("#f7e9a8", "#9a6700", "#efdc85"),
+        },
+    },
+}
+THEME_COLOR_KEYS = ("BG", "SIDEBAR", "SURFACE", "SURFACE2", "BORDER", "TRACK", "TEXT", "MUTED", "ACC",
+                    "ACC_H", "VIOLET", "GOOD", "WARN", "DANGER", "LOCK_BG")
+BTN_KINDS = {}
+THEME = "dark"
+
+
+def set_theme(name):
+    """Switch the module-level colour constants (BG, TEXT, ACC ...) to the 'dark' or 'light' palette."""
+    global THEME, DIS_BG, DIS_FG
+    p = THEMES[name]
+    THEME = name
+    g = globals()
+    for k in THEME_COLOR_KEYS:
+        g[k] = p[k]
+    DIS_BG, DIS_FG = p["DIS_BG"], p["DIS_FG"]
+    BTN_KINDS.clear()
+    BTN_KINDS.update(p["btn"])
+
+
+def theme_map(old, new):
+    """{old colour: new colour} for every theme colour (lower-case hex), used to recolour live widgets."""
+    a, b = THEMES[old], THEMES[new]
+    m = {a[k].lower(): b[k].lower() for k in THEME_COLOR_KEYS}
+    m[a["DIS_BG"].lower()] = b["DIS_BG"].lower()
+    m[a["DIS_FG"].lower()] = b["DIS_FG"].lower()
+    return m
+
+
+set_theme("dark")
 
 
 # ----------------------------------------------------------------- helpers
@@ -242,6 +295,8 @@ def today_key():
 def default_settings():
     return {
         "goal": 4,
+        "tmode": "tapasya",          # tapasya = strict lock, sangharsh = normal use without any lock
+        "invert": False,             # inverted (light) interface
         "keys": {},
         "self": {"study": 50, "break": 10, "cycles": 4, "audio": "", "audio_url": "", "volume": 70,
                  "pdfs": [], "pdf_state": {}, "pdf_night": True},
@@ -283,6 +338,9 @@ def load_data():
     for mode in ("self", "lecture"):
         if isinstance(old.get(mode), dict):
             new[mode].update(old[mode])
+    if old.get("tmode") in ("tapasya", "sangharsh"):
+        new["tmode"] = old["tmode"]
+    new["invert"] = bool(old.get("invert", False))
     lec = new["lecture"]
     if not lec.get("queue") and lec.get("url") and parse_youtube(lec["url"])[0]:
         lec["queue"] = [lec["url"]]            # the single link of older versions becomes the first lecture
@@ -299,8 +357,8 @@ def save_data(d):
         print("save error", e)
 
 
-def dark_titlebar(win):
-    """Dark window title bar on Windows 10/11 (ignored elsewhere)."""
+def dark_titlebar(win, dark=True):
+    """Dark (or light) window title bar on Windows 10/11 (ignored elsewhere)."""
     if not IS_WIN:
         return
     try:
@@ -309,7 +367,7 @@ def dark_titlebar(win):
         user32.GetParent.restype = ctypes.c_void_p
         user32.GetParent.argtypes = [ctypes.c_void_p]
         hwnd = user32.GetParent(win.winfo_id())
-        val = ctypes.c_int(1)
+        val = ctypes.c_int(1 if dark else 0)
         for attr in (20, 19):
             ctypes.windll.dwmapi.DwmSetWindowAttribute(
                 ctypes.c_void_p(hwnd), attr, ctypes.byref(val), ctypes.sizeof(val))
@@ -664,6 +722,8 @@ button,select,input,textarea{font-family:inherit}
 .krow{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;font-size:12px}
 .keybtn{min-width:96px;border:1px solid var(--line);background:var(--sur2);color:var(--text);border-radius:8px;padding:6px 10px;font-size:12px;font-weight:700;cursor:pointer}
 .keybtn.cap{border-color:var(--accent);color:var(--accent)}
+body.inv{filter:invert(1) hue-rotate(180deg)}
+body.inv #yt,body.inv .page,body.inv #ya{filter:invert(1) hue-rotate(180deg)}  /* video and documents keep their real colours */
 #toast{display:none;position:fixed;left:50%;bottom:26px;transform:translateX(-50%);z-index:300;background:#1c2128;border:1px solid var(--line);color:var(--text);padding:10px 16px;border-radius:10px;font-size:13px;max-width:80%;text-align:center;box-shadow:0 8px 30px rgba(0,0,0,.5)}
 </style></head><body>
 <div id="app">
@@ -679,6 +739,7 @@ button,select,input,textarea{font-family:inherit}
   <div class="seg" id="views" style="display:none"><button id="v-video" onclick="setView('video')">Video</button><button id="v-split" class="on" onclick="setView('split')">Split</button><button id="v-pdf" onclick="setView('pdf')">PDF</button></div>
   <button class="b" id="swapb" style="display:none" onclick="doSwap()">Swap sides</button>
   <button class="b" id="vpp" style="display:none" onclick="toggle()">Pause video</button>
+  <button class="b" id="invb" onclick="toggleInvert()" title="Invert the colours of the whole interface">Invert</button>
   <button class="b" id="cbtn" onclick="toggleCalc()">Calculator</button>
   <button class="b" id="dbtn" onclick="toggleDrawer()">Doubts</button>
   <button class="b warn" id="pbtn" onclick="prayerToggle()">Prayer break</button>
@@ -709,7 +770,8 @@ button,select,input,textarea{font-family:inherit}
     <span id="hlmode" style="display:none"><button class="tool on" id="hm-free" onclick="setHlMode('free')" title="Draw freely like a marker">Free</button> <button class="tool" id="hm-text" onclick="setHlMode('text')" title="Drag over text: highlights whole words, line by line">Text</button></span>
     <input type="range" id="thick" style="display:none"><span id="thv"></span>
     <span class="vsep"></span>
-    <button class="tool" onclick="undo()">Undo</button>
+    <button class="tool" id="t-undo" onmousedown="event.preventDefault()" onclick="undo()" title="Undo (Ctrl+Z)">Undo</button>
+    <button class="tool" id="t-redo" onmousedown="event.preventDefault()" onclick="redo()" title="Redo (Ctrl+Y or Ctrl+Shift+Z)">Redo</button>
     <button class="tool" id="nightb" onclick="toggleNight()">Night</button>
     <button class="tool" id="addpane" onclick="addPane()">+ PDF pane</button>
     <button class="tool" onclick="togglePop('pgpop')" title="Insert blank pages, set a page size, delete a page">Pages</button>
@@ -725,7 +787,7 @@ button,select,input,textarea{font-family:inherit}
     <button class="tool" id="f-b" onclick="toggleFmt('b')" title="Bold"><b>B</b></button><button class="tool" id="f-i" onclick="toggleFmt('i')" title="Italic"><i>I</i></button><button class="tool" id="f-u" onclick="toggleFmt('u')" title="Underline"><u>U</u></button>
     <span class="vsep"></span><span class="flbl">Colour</span><span id="fsw"></span><input type="color" id="fcol" title="Any text colour">
     <span class="vsep"></span><button class="tool" id="f-hl" onclick="toggleFmt('hl')" title="Highlight the text">Highlight</button><span id="fhsw"></span><input type="color" id="fhcol" title="Any highlight colour">
-    <span class="flbl2">Click a text with the Select or Text tool to edit it again. Double-click to change its words.</span>
+    <span class="flbl2">Click a text to edit it. Ctrl+Enter or Esc finishes. Drag to move, arrow keys nudge, Ctrl+D copies, Delete removes.</span>
    </div>
    <div class="pop" id="pgpop">
     <div class="lbl">Insert blank page</div>
@@ -806,6 +868,8 @@ $('pv').addEventListener('mouseenter',function(){hoverPane='pv';});$('pv').addEv
 
 /* ================= doubts / audio / prayer ================= */
 function prayerToggle(){api(S&&S.phase==='paused'?'/resume':'/pause',{});}
+function toggleInvert(){api('/invert',{on:!(S&&S.invert)});}
+function pbLabel(){return (S&&S.tmode==='sangharsh')?'Pause':'Prayer break';}
 function audioToggle(){api('/audio',{cmd:'toggle'});}
 function audioVol(v){api('/audio',{cmd:'volume',v:parseInt(v,10)});}
 function saveDoubt(){var v=$('inp').value.trim();if(!v)return;var t=(hasVideo&&ready)?player.getCurrentTime():0;api('/doubt',{text:v,t:t});$('inp').value='';}
@@ -963,12 +1027,12 @@ function syncPause(){
   if(ready){var st=player.getPlayerState();wasPlaying=(st===1||st===3);try{player.pauseVideo();}catch(e){}}
   $('pbtn').textContent='Resume';$('pbtn').className='b good';}
  else if(!p&&prayerPaused){prayerPaused=false;
-  $('pbtn').textContent='Prayer break';$('pbtn').className='b warn';
+  $('pbtn').textContent=pbLabel();$('pbtn').className='b warn';
   if(wasPlaying){try{player.playVideo();}catch(e){}}}
 }
 
 /* ================= PDF reader: tools ================= */
-var tool='hand',hlMode='free',panes=[],activePane=null,undoStack=[],nightOn=false,wordsCache={},sel=null;
+var tool='hand',hlMode='free',panes=[],activePane=null,nightOn=false,wordsCache={},sel=null;
 var PAL={hl:[[1,0.88,0.1],[0.45,0.9,0.4],[1,0.55,0.75],[0.45,0.75,1],[1,0.6,0.2]],
          pen:[[0.93,0.18,0.18],[0.2,0.4,0.95],[0.05,0.05,0.05],[0.1,0.65,0.3]],
          laser:[[1,0.1,0.1],[1,0.55,0.1],[1,0.9,0.1],[0.2,0.9,0.3],[0.2,0.6,1],[0.9,0.3,1]]};
@@ -1242,22 +1306,32 @@ function commit(P,n,body){
  body.doc=P.doc;body.page=n;setSaved('saving');
  api('/annot',body).then(function(r){
   if(r.error){setSaved('err',r.error);clearOv(P.pages[n].ov);return;}
-  if(r.xref)undoStack.push({doc:body.doc,page:n,xref:r.xref});
   if(r.err)setSaved('err',r.err);refreshDocPage(body.doc,n);
  }).catch(function(){setSaved('err','server error');clearOv(P.pages[n].ov);});
 }
 function eraseAt(P,n,p){
  api('/annots/'+P.doc+'/'+n).then(function(list){
   var best=null,ba=1e18;
-  (list||[]).forEach(function(a){[a.rect,a.rect2].forEach(function(r){
+  (list||[]).forEach(function(a){if(a.type==='Link'||a.type==='Widget'||a.type==='Popup')return;[a.rect,a.rect2].forEach(function(r){
    if(r&&p[0]>=r[0]-2&&p[0]<=r[2]+2&&p[1]>=r[1]-2&&p[1]<=r[3]+2){var ar=(r[2]-r[0])*(r[3]-r[1]);if(ar<ba){ba=ar;best=a;}}});});
   if(best){setSaved('saving');api('/annot_del',{doc:P.doc,page:n,xref:best.xref}).then(function(r){if(r.err)setSaved('err',r.err);refreshDocPage(P.doc,n);});}
  });
 }
-function undo(){
- var u=undoStack.pop();if(!u)return;setSaved('saving');
- api('/annot_del',{doc:u.doc,page:u.page,xref:u.xref}).then(function(r){if(r.err)setSaved('err',r.err);refreshDocPage(u.doc,u.page);});
+/* Undo / Redo: the history (strokes, highlights, text, images, moves, page changes) is kept by the PDF engine */
+function histOp(redoing){
+ if(ed){ed.ta.focus();try{document.execCommand(redoing?'redo':'undo');}catch(e){}return;}   /* typing: undo the typing */
+ var P=activePane||panes[0];if(!P||!P.info)return;
+ clearSel();setSaved('saving');
+ api(redoing?'/redo':'/undo',{doc:P.doc}).then(function(r){
+  if(r.error){toast(r.error,6000);return;}
+  if(r.empty){toast(redoing?'Nothing to redo':'Nothing to undo',1800);return;}
+  if(r.err)setSaved('err',r.err);
+  if(r.layout)reloadDoc(P.doc,r.page);else refreshDocPage(P.doc,r.page);
+  toast(redoing?'Redone':'Undone',1100);
+ }).catch(function(){setSaved('err','server error');});
 }
+function undo(){histOp(false);}
+function redo(){histOp(true);}
 /* ================= pages (blank pages, page size), images, formatted text ================= */
 var U2PT={pt:1,mm:72/25.4,cm:72/2.54,'in':72},PRESETS={a4:[595.28,841.89],a3:[841.89,1190.55],a5:[419.53,595.28],letter:[612,792],legal:[612,1008]};
 var insW=595.28,insH=841.89,delArm=0,osel=null,ed=null,FONTS=[];
@@ -1285,7 +1359,7 @@ function togglePop(id){
 }
 function sizeOk(w,h){return w>=36&&w<=14400&&h>=36&&h<=14400;}
 function reloadDoc(doc,gotoPage){
- undoStack=undoStack.filter(function(u){return u.doc!==doc;});wordsCache={};clearSel();
+ wordsCache={};clearSel();
  panes.forEach(function(P){if(P.doc===doc){P.gotoPage=gotoPage;openDoc(P,doc);}});
 }
 function insertBlank(){
@@ -1349,7 +1423,6 @@ function pageResizeDrag(P,pg,n,mode,e){
 }
 
 /* ---- selecting, moving and resizing images / text boxes ---- */
-function renameUndo(doc,page,ox,nx){undoStack.forEach(function(u){if(u.doc===doc&&u.page===page&&u.xref===ox)u.xref=nx;});}
 function pagePt(ev){var r=osel.pg.el.getBoundingClientRect(),k=osel.P.info.pages[osel.n][0]/r.width;return {x:(ev.clientX-r.left)*k,y:(ev.clientY-r.top)*k};}
 function clearSel(){if(osel){if(osel.el&&osel.el.parentNode)osel.el.parentNode.removeChild(osel.el);osel=null;}updateFmtVisibility();}
 function positionSel(){
@@ -1394,12 +1467,30 @@ function selResizeText(e){
  dragH(function(ev){var p=pagePt(ev),w=Math.max(40,p.x-r0[0]);o.vrect=[r0[0],r0[1],r0[0]+w,r0[3]];positionSel();},
   function(){var m=Object.assign({},o.meta||{});m.width=o.vrect[2]-o.vrect[0];replaceTextObject(m);});
 }
+var objBusy=false,objAgain=false,nudgeTimer=0;
 function commitObjRect(){
- if(!osel)return;var o=osel.o,P=osel.P,n=osel.n;setSaved('saving');
+ if(!osel)return;if(objBusy){objAgain=true;return;}
+ var s=osel,o=s.o,P=s.P,n=s.n;objBusy=true;setSaved('saving');
  api('/obj_set',{doc:P.doc,page:n,xref:o.xref,rect:o.vrect}).then(function(r){
+  objBusy=false;
   if(r.error){toast(r.error,6000);return;}
-  if(r.xref&&r.xref!==o.xref){renameUndo(P.doc,n,o.xref,r.xref);o.xref=r.xref;}
+  if(r.xref&&r.xref!==o.xref)o.xref=r.xref;
   refreshDocPage(P.doc,n);
+  if(objAgain){objAgain=false;if(osel===s)commitObjRect();}
+ }).catch(function(){objBusy=false;setSaved('err','server error');});
+}
+function nudgeSel(k,d){
+ if(!osel)return;var o=osel.o,sz=osel.P.info.pages[osel.n],r=o.vrect,w=r[2]-r[0],h=r[3]-r[1];
+ var dx=k==='ArrowLeft'?-d:(k==='ArrowRight'?d:0),dy=k==='ArrowUp'?-d:(k==='ArrowDown'?d:0);
+ var nx=Math.max(0,Math.min(sz[0]-w,r[0]+dx)),ny=Math.max(0,Math.min(sz[1]-h,r[1]+dy));
+ o.vrect=[nx,ny,nx+w,ny+h];positionSel();clearTimeout(nudgeTimer);
+ var s=osel;nudgeTimer=setTimeout(function(){if(osel===s)commitObjRect();},350);   /* one undo step per burst of arrow keys */
+}
+function dupSel(){
+ if(!osel)return;var s=osel;setSaved('saving');
+ api('/obj_dup',{doc:s.P.doc,page:s.n,xref:s.o.xref}).then(function(r){
+  if(r.error){toast(r.error,5000);return;}
+  refreshDocPage(s.P.doc,s.n);selectObject(s.P,s.n,{xref:r.xref,kind:r.kind,vrect:r.vrect,meta:r.meta});toast('Copy added',1500);
  }).catch(function(){setSaved('err','server error');});
 }
 function deleteSel(){
@@ -1444,7 +1535,6 @@ function insertImageBlob(blob){
   setSaved('saving');
   return api('/obj_add',{doc:P.doc,page:n,kind:'image',rect:rect,png:data}).then(function(r){
    if(r.error){toast('Could not insert the image: '+r.error,7000);return;}
-   undoStack.push({doc:P.doc,page:n,xref:r.xref});
    $('impop').style.display='none';setTool('hand');refreshDocPage(P.doc,n);
    selectObject(P,n,{xref:r.xref,kind:'image',vrect:rect,meta:null});
    toast('Image added. Drag it to move, drag a corner to resize (proportions stay locked).',5000);
@@ -1551,21 +1641,27 @@ function openEditor(P,pg,n,x,y,ppx,wcss,text,obj){
  ed={P:P,pg:pg,n:n,ta:ta,ppx:ppx,x:x,y:y,obj:obj,done:false};fmtCss(ta);pg.el.appendChild(ta);
  function grow(){ta.style.height='auto';ta.style.height=ta.scrollHeight+'px';}
  ta.addEventListener('input',grow);
- ta.addEventListener('keydown',function(ev){ev.stopPropagation();if(ev.key==='Escape'){commitText();}});
+ ta.addEventListener('keydown',function(ev){ev.stopPropagation();if(ev.key==='Escape'||(ev.key==='Enter'&&(ev.ctrlKey||ev.metaKey))){ev.preventDefault();commitText();}});
  ta.addEventListener('blur',function(ev){var rt=ev.relatedTarget;if(rt&&$('ftools').contains(rt))return;setTimeout(function(){if(ed&&ed.ta===ta)commitText();},120);});
  updateFmtVisibility();setTimeout(function(){ta.focus();grow();},0);
+}
+function sameMeta(a,b){
+ if(!a||!b)return false;
+ return a.text===b.text&&a.font===b.font&&a.size===b.size&&!!a.b===!!b.b&&!!a.i===!!b.i&&!!a.u===!!b.u&&a.color===b.color&&!!a.hl===!!b.hl&&(!a.hl||a.hlc===b.hlc)&&Math.abs((a.width||0)-(b.width||0))<0.6;
 }
 function commitText(){
  if(!ed||ed.done)return;var t=ed;t.done=true;ed=null;
  var val=t.ta.value.replace(/\s+$/,''),w=t.ta.offsetWidth||200;t.ta.remove();updateFmtVisibility();
- if(!val)return;
+ if(!val){   /* an emptied text box is removed (Undo brings it back) */
+  if(t.obj){setSaved('saving');api('/annot_del',{doc:t.P.doc,page:t.n,xref:t.obj.xref}).then(function(r){if(r.err)setSaved('err',r.err);refreshDocPage(t.P.doc,t.n);});}
+  return;}
  var meta={text:val,font:FMT.font,size:FMT.size,b:FMT.b,i:FMT.i,u:FMT.u,color:FMT.color,hl:FMT.hl,hlc:FMT.hlc,width:Math.max(40,w*t.ppx)};
+ if(t.obj&&sameMeta(t.obj.meta,meta)){selectObject(t.P,t.n,t.obj);return;}   /* nothing changed: no new history step */
  var img=renderText(meta),x=t.x*t.ppx,y=t.y*t.ppx,rect=[x,y,x+img.w,y+img.h],P=t.P,n=t.n;
  setSaved('saving');
  var call=t.obj?api('/obj_set',{doc:P.doc,page:n,xref:t.obj.xref,rect:rect,png:img.data,meta:meta}):api('/obj_add',{doc:P.doc,page:n,kind:'text',rect:rect,png:img.data,meta:meta});
  call.then(function(r){
   if(r.error){toast('Could not save the text: '+r.error,7000);return;}
-  if(t.obj)renameUndo(P.doc,n,t.obj.xref,r.xref);else undoStack.push({doc:P.doc,page:n,xref:r.xref});
   refreshDocPage(P.doc,n);selectObject(P,n,{xref:r.xref,kind:'text',vrect:rect,meta:meta});
  }).catch(function(){setSaved('err','server error');});
 }
@@ -1581,7 +1677,7 @@ function replaceTextObject(meta){
  setSaved('saving');
  return api('/obj_set',{doc:P.doc,page:n,xref:o.xref,rect:rect,png:img.data,meta:meta}).then(function(r){
   if(r.error){toast(r.error,6000);return;}
-  renameUndo(P.doc,n,o.xref,r.xref);o.xref=r.xref;o.vrect=rect;o.meta=meta;if(osel===s)positionSel();refreshDocPage(P.doc,n);
+  o.xref=r.xref;o.vrect=rect;o.meta=meta;if(osel===s)positionSel();refreshDocPage(P.doc,n);
  });
 }
 function loadFonts(){
@@ -1767,7 +1863,10 @@ document.addEventListener('keydown',function(e){
  if(typing){if(e.altKey)e.preventDefault();return;}
  if(osel&&(k==='Delete'||k==='Backspace')){e.preventDefault();deleteSel();return;}
  if(k==='Escape'&&osel){clearSel();return;}
- if(e.ctrlKey&&k.toLowerCase()==='z'){e.preventDefault();undo();return;}
+ if(e.ctrlKey&&!e.altKey&&k.toLowerCase()==='z'){e.preventDefault();if(e.shiftKey)redo();else undo();return;}
+ if(e.ctrlKey&&!e.altKey&&k.toLowerCase()==='y'){e.preventDefault();redo();return;}
+ if(e.ctrlKey&&!e.altKey&&k.toLowerCase()==='d'&&osel){e.preventDefault();dupSel();return;}
+ if(osel&&!e.ctrlKey&&!e.altKey&&k.indexOf('Arrow')===0){e.preventDefault();nudgeSel(k,e.shiftKey?10:1);return;}
  var act=keyAct[combo(e)];
  if(act&&hasVideo){e.preventDefault();runAction(act);return;}
  if(hoverPane==='pv'&&hasVideo){
@@ -1787,7 +1886,9 @@ function syncQueue(){
  if(ended&&hasVideo){var i=qIdx();if(i>=0&&i<queue.length-1){ended=false;playQ(i+1,true);}}
 }
 function sync(s){
- S=s;syncPause();if(hasVideo)syncQueue();applyYa();
+ S=s;syncPause();
+ document.body.classList.toggle('inv',!!s.invert);var ib=$('invb');if(ib)ib.className='b'+(s.invert?' acc':'');
+ if(!prayerPaused)$('pbtn').textContent=pbLabel();if(hasVideo)syncQueue();applyYa();
  if(s.pdf){var sv=$('saved');
   if(s.pdf.err){if(s.pdf.err!==lastPdfErr){lastPdfErr=s.pdf.err;toast('Could not save PDF edits (will keep retrying): '+s.pdf.err,9000);}
    sv.textContent='Not saved';sv.style.color='#f85149';sv.title=s.pdf.err;}
@@ -1809,7 +1910,7 @@ function renderTop(){
 api('/state').then(function(s){
  S=s;hasVideo=!!S.has_video;hasPdf=(S.pdfs||[]).length>0;ratio=S.split||55;swap=!!S.swap;
  document.body.classList.toggle('lec',S.mode==='lecture');
- $('brand').textContent=S.mode==='lecture'?'Lecture':'Self study';
+ $('brand').textContent=(S.mode==='lecture'?'Lecture':'Self study')+' \u00b7 '+(S.tmode==='sangharsh'?'Sangharsh':'Tapasya');
  $('views').style.display=(hasVideo&&hasPdf)?'flex':'none';
  $('swapb').style.display=(hasVideo&&hasPdf)?'':'none';
  $('vpp').style.display=hasVideo?'':'none';
@@ -1917,6 +2018,8 @@ class PdfStore:
     * A background saver writes the whole PDF back into the ORIGINAL file shortly after the last
       edit (temp file + atomic replace, retried if another program is touching the file).
     * If a save fails the edits stay in memory and are retried; nothing is thrown away.
+    * Undo / Redo: every edit (strokes, highlights, text, images, moves, page changes) is recorded as a
+      reversible step; see _record / _apply.
     * No backup copies are made. (Only if the original file can not be written at all when the
       session closes, one rescue copy of your edits is stored so they are not lost.)
     """
@@ -1943,7 +2046,8 @@ class PdfStore:
             with open(path, "rb") as f:
                 data = f.read()
             d = self.fz.open(stream=data, filetype="pdf")
-            e = {"doc": d, "dirty": False, "t": 0.0, "err": None}
+            e = {"doc": d, "dirty": False, "t": 0.0, "err": None,
+                 "hist": [], "redo": [], "u2x": {}, "x2u": {}, "specs": {}, "nuid": 1}
             self.docs[path] = e
             pdf_log(f"opened {path} ({len(data)} bytes, {len(d)} pages)")
         return e
@@ -2076,6 +2180,252 @@ class PdfStore:
         e["t"] = time.monotonic()
         self._bump(path)
 
+    # ---- undo / redo
+    # Every change is recorded as a small step that can be reversed exactly:
+    #   ("add", uid, page)  ("del", uid, page)  ("set", uid, page, before, after)
+    #   ("pins", first, count, w, h)  ("pdel", page, snapshot)  ("pres", page, old_w, old_h, new_w, new_h)
+    # An annotation keeps its `uid` for life; its PDF object number (xref) may change when an undo / redo
+    # re-creates it, so history never stores xrefs. Steps are always undone / redone in strict order, which
+    # keeps page numbers consistent. History lives for the current study session.
+    HIST_MAX = 400
+    HIST_BYTES = 300 * 1024 * 1024
+
+    def _record(self, e, op):
+        e["hist"].append(op)
+        e["redo"].clear()                       # a new action ends the redo chain
+        self._trim(e)
+
+    def _trim(self, e):
+        while len(e["hist"]) > self.HIST_MAX:
+            e["hist"].pop(0)
+        total = sum(len(o[2]) for o in e["hist"] if o[0] == "pdel" and o[2])
+        while total > self.HIST_BYTES and e["hist"]:
+            o = e["hist"].pop(0)
+            if o[0] == "pdel" and o[2]:
+                total -= len(o[2])
+
+    def _reg(self, e, xref, spec):
+        uid = e["nuid"]
+        e["nuid"] += 1
+        e["u2x"][uid] = int(xref)
+        e["x2u"][int(xref)] = uid
+        e["specs"][uid] = spec
+        return uid
+
+    @staticmethod
+    def _xy(p):
+        return (float(p[0]), float(p[1]))
+
+    @staticmethod
+    def _is_pt(o):
+        if hasattr(o, "x") and hasattr(o, "y"):
+            return True
+        try:
+            return len(o) == 2 and all(isinstance(c, (int, float)) for c in o)
+        except TypeError:
+            return False
+
+    @staticmethod
+    def _rl(r):
+        return [float(r.x0), float(r.y0), float(r.x1), float(r.y1)]
+
+    def _capture(self, page, a):
+        """Describe an existing annotation (un-rotated page coordinates) so it can be re-created.
+        None = this kind of annotation cannot be restored."""
+        t = a.type[1]
+        cols = a.colors or {}
+        stroke = tuple(cols.get("stroke") or (1, 0.9, 0.2))[:3]
+        if t == "Ink":
+            v = a.vertices or []
+            strokes = [v] if (v and self._is_pt(v[0])) else v
+            strokes = [[self._xy(p) for p in s] for s in strokes if s]
+            if not strokes:
+                return None
+            op = a.opacity
+            return {"k": "ink", "strokes": strokes, "col": stroke,
+                    "w": float((a.border or {}).get("width", 1) or 1),
+                    "op": 1.0 if (op is None or op < 0) else float(op)}
+        if t == "Highlight":
+            pts = [self._xy(p) for p in (a.vertices or [])]
+            rects = []
+            for i in range(0, len(pts) - 3, 4):
+                xs, ys = [p[0] for p in pts[i:i + 4]], [p[1] for p in pts[i:i + 4]]
+                rects.append([min(xs), min(ys), max(xs), max(ys)])
+            return {"k": "hl", "rects": rects, "col": stroke} if rects else None
+        if t == "Stamp":
+            info = a.info or {}
+            title = info.get("title")
+            meta = {}
+            if title == "StudyLockText":
+                try:
+                    meta = json.loads(info.get("subject") or "{}")
+                except ValueError:
+                    meta = {"text": info.get("content", "")}
+            png = a.get_pixmap(matrix=self.fz.Matrix(4, 4), alpha=True).tobytes("png")
+            return {"k": "stamp", "rect": self._rl(a.rect), "png": png,
+                    "skind": "text" if title == "StudyLockText" else "image", "meta": meta}
+        if t == "FreeText":
+            return {"k": "ft", "rect": self._rl(a.rect), "text": (a.info or {}).get("content", ""),
+                    "size": 12.0, "col": (0, 0, 0), "rot": 0}
+        return None
+
+    def _uid_of(self, e, page, xref):
+        """uid of an annotation. Annotations from an earlier session get one (and are captured) the first
+        time they are touched, so erasing them can be undone too."""
+        xref = int(xref)
+        uid = e["x2u"].get(xref)
+        if uid is not None:
+            return uid
+        try:
+            a = page.load_annot(xref)
+            spec = self._capture(page, a) if a is not None else None
+        except Exception:
+            spec = None
+        return self._reg(e, xref, spec) if spec else None
+
+    def _create(self, page, s):
+        """Build an annotation from a spec (un-rotated page coordinates)."""
+        k = s["k"]
+        if k == "hl":
+            a = page.add_highlight_annot(quads=[self.fz.Rect(*r) for r in s["rects"]])
+            if a is None:
+                raise RuntimeError("could not create the highlight")
+            a.set_colors(stroke=tuple(s["col"]))
+            a.update()
+            return a
+        if k == "ink":
+            a = page.add_ink_annot([[tuple(p) for p in st] for st in s["strokes"]])
+            if a is None:
+                raise RuntimeError("could not create the stroke")
+            a.set_colors(stroke=tuple(s["col"]))
+            a.set_border(width=float(s.get("w", 3)))
+            op = float(s.get("op", 1))
+            if op < 1:
+                a.set_opacity(op)
+            a.update()
+            return a
+        if k == "ft":
+            kw = dict(fontsize=float(s["size"]), fontname="helv", text_color=tuple(s["col"]), align=0)
+            if s.get("rot"):
+                kw["rotate"] = s["rot"]
+            try:
+                a = page.add_freetext_annot(self.fz.Rect(*s["rect"]), str(s["text"]), **kw)
+            except TypeError:
+                kw.pop("rotate", None)
+                a = page.add_freetext_annot(self.fz.Rect(*s["rect"]), str(s["text"]), **kw)
+            if a is None:
+                raise RuntimeError("the text did not fit in its box")
+            return a
+        if k == "stamp":
+            a = self._add_image_annot(page, self.fz.Rect(*s["rect"]), s["png"])
+            self._stamp_info(a, s.get("skind", "image"), s.get("meta") or {})
+            return a
+        raise RuntimeError("unknown annotation type")
+
+    def _make(self, e, uid, n, spec=None):
+        spec = spec or e["specs"].get(uid)
+        if not spec:
+            raise RuntimeError("this object cannot be restored")
+        a = self._create(e["doc"][n], spec)
+        e["u2x"][uid] = int(a.xref)
+        e["x2u"][int(a.xref)] = uid
+        e["specs"][uid] = spec
+
+    def _remove(self, e, uid, n):
+        xref = e["u2x"].get(uid)
+        if xref is None:
+            return
+        page = e["doc"][n]
+        try:
+            a = page.load_annot(int(xref))
+        except Exception:
+            a = None
+        if a is not None:
+            page.delete_annot(a)
+        e["x2u"].pop(int(xref), None)
+        e["u2x"][uid] = None
+
+    def _snapshot(self, d):
+        try:
+            data = d.tobytes(garbage=0)
+        except Exception:
+            return None
+        return data if len(data) <= self.HIST_BYTES // 2 else None
+
+    def _apply(self, e, op, undo):
+        """Run one recorded step backwards (undo) or forwards (redo). Returns (info, step for the other stack)."""
+        k = op[0]
+        d = e["doc"]
+        if k in ("add", "del"):
+            _, uid, n = op
+            if (k == "add") == undo:
+                self._remove(e, uid, n)
+            else:
+                self._make(e, uid, n)
+            return {"page": n, "layout": False}, op
+        if k == "set":
+            _, uid, n, before, after = op
+            self._remove(e, uid, n)
+            self._make(e, uid, n, before if undo else after)
+            return {"page": n, "layout": False}, op
+        if k == "pins":
+            _, first, count, w, h = op
+            if undo:
+                for _ in range(count):
+                    d.delete_page(first)
+            else:
+                self._insert_pages(d, first, w, h, count)
+            return {"page": max(0, min(first, len(d) - 1)), "layout": True}, op
+        if k == "pdel":
+            _, n, snap = op
+            if undo:
+                if not snap:
+                    raise RuntimeError("this page was too large to restore")
+                d2 = self.fz.open(stream=snap, filetype="pdf")
+                try:
+                    d.close()
+                except Exception:
+                    pass
+                e["doc"] = d2
+                return {"page": n, "layout": True}, ("pdel", n, None)
+            snap2 = self._snapshot(d)
+            d.delete_page(n)
+            return {"page": max(0, n - 1), "layout": True}, ("pdel", n, snap2)
+        if k == "pres":
+            _, n, ow, oh, nw, nh = op
+            self._resize(d[n], ow if undo else nw, oh if undo else nh)
+            return {"page": n, "layout": True}, op
+        raise RuntimeError("unknown history step")
+
+    def _step(self, path, undo):
+        with self.lock:
+            e = self._entry(path)
+            src_stack, dst_stack = (e["hist"], e["redo"]) if undo else (e["redo"], e["hist"])
+            if not src_stack:
+                return {"err": None, "empty": True}
+            op = src_stack.pop()
+            try:
+                info, rev = self._apply(e, op, undo)
+            except Exception as ex:
+                pdf_log(f"{'undo' if undo else 'redo'} failed ({op[0]}): {ex}")
+                return {"error": f"Could not {'undo' if undo else 'redo'} that: {ex}"}
+            if rev[0] == "pdel" and not undo and not rev[2]:
+                e["hist"].clear()               # too large to snapshot: older steps could not be trusted any more
+            else:
+                dst_stack.append(rev)
+            self._trim(e)
+            self._dirty(path, e)
+            pdf_log(f"{'undo' if undo else 'redo'} {op[0]} file={os.path.basename(path)}")
+            info.update({"err": None, "empty": False})
+            return info
+
+    def undo(self, path):
+        return self._step(path, True)
+
+    def redo(self, path):
+        return self._step(path, False)
+
+    # ---- annotations
     def add(self, path, n, b):
         with self.lock:
             e = self._entry(path)
@@ -2083,23 +2433,11 @@ class PdfStore:
             kind = b.get("type")
             col = tuple(max(0.0, min(1.0, float(c))) for c in b.get("color", [1, 0.9, 0.2]))[:3]
             if kind == "highlight":
-                quads = [self._unrot_rect(page, r) for r in b["rects"]]
-                a = page.add_highlight_annot(quads=quads)
-                if a is None:
-                    raise RuntimeError("could not create the highlight")
-                a.set_colors(stroke=col)
-                a.update()
+                spec = {"k": "hl", "rects": [self._rl(self._unrot_rect(page, r)) for r in b["rects"]], "col": col}
             elif kind == "ink":
                 strokes = [[self._unrot_pt(page, float(x), float(y)) for x, y in s] for s in b["strokes"]]
-                a = page.add_ink_annot(strokes)
-                if a is None:
-                    raise RuntimeError("could not create the stroke")
-                a.set_colors(stroke=col)
-                a.set_border(width=float(b.get("width", 3)))
-                op = float(b.get("opacity", 1))
-                if op < 1:
-                    a.set_opacity(op)
-                a.update()
+                spec = {"k": "ink", "strokes": strokes, "col": col, "w": float(b.get("width", 3)),
+                        "op": float(b.get("opacity", 1))}
             elif kind == "text":
                 size = float(b.get("size", 14))
                 rect = self._unrot_rect(page, b["rect"])
@@ -2107,19 +2445,13 @@ class PdfStore:
                     rect.x1 = rect.x0 + 40
                 if rect.height < size * 1.6:
                     rect.y1 = rect.y0 + size * 1.6
-                kw = dict(fontsize=size, fontname="helv", text_color=col, align=0)
-                if page.rotation:
-                    kw["rotate"] = page.rotation
-                try:
-                    a = page.add_freetext_annot(rect, str(b["text"]), **kw)
-                except TypeError:
-                    kw.pop("rotate", None)
-                    a = page.add_freetext_annot(rect, str(b["text"]), **kw)
-                if a is None:
-                    raise RuntimeError("the text did not fit in its box")
+                spec = {"k": "ft", "rect": self._rl(rect), "text": str(b["text"]), "size": size, "col": col,
+                        "rot": page.rotation}
             else:
                 raise RuntimeError("unknown annotation type")
+            a = self._create(page, spec)
             xref = a.xref
+            self._record(e, ("add", self._reg(e, xref, spec), n))
             self._dirty(path, e)
             pdf_log(f"edit {kind} xref={xref} page={n + 1} rotation={page.rotation} file={os.path.basename(path)}")
             return {"xref": xref, "err": None}
@@ -2130,7 +2462,13 @@ class PdfStore:
             page = e["doc"][n]
             a = page.load_annot(int(xref))
             if a is not None:
+                xref = int(xref)
+                uid = self._uid_of(e, page, xref)          # described BEFORE it disappears (so Undo can bring it back)
                 page.delete_annot(a)
+                if uid is not None:
+                    e["x2u"].pop(xref, None)
+                    e["u2x"][uid] = None
+                    self._record(e, ("del", uid, n))
                 self._dirty(path, e)
                 pdf_log(f"erase xref={xref} page={n + 1} file={os.path.basename(path)}")
             return {"err": None}
@@ -2143,16 +2481,20 @@ class PdfStore:
             raise ValueError(f"page sizes must be between {int(lo)} and {int(hi)} points")
         return v
 
+    def _insert_pages(self, d, at, w, h, count):
+        first = at if 0 <= at < len(d) else len(d)
+        for i in range(count):
+            d.new_page(pno=first + i if first + i < len(d) else -1, width=w, height=h)
+        return first
+
     def page_insert(self, path, at, width, height, count=1):
         with self.lock:
             e = self._entry(path)
             d = e["doc"]
             w, h = self._size(width), self._size(height)
             count = max(1, min(50, int(count)))
-            at = int(at)
-            first = at if 0 <= at < len(d) else len(d)
-            for i in range(count):
-                d.new_page(pno=first + i if first + i < len(d) else -1, width=w, height=h)
+            first = self._insert_pages(d, int(at), w, h, count)
+            self._record(e, ("pins", first, count, w, h))
             self._dirty(path, e)
             pdf_log(f"insert {count} blank page(s) {w:.0f}x{h:.0f} at {first + 1} file={os.path.basename(path)}")
             return {"index": first, "err": None}
@@ -2163,29 +2505,42 @@ class PdfStore:
             d = e["doc"]
             if len(d) <= 1:
                 raise ValueError("a PDF needs at least one page")
-            d.delete_page(int(n))
+            n = int(n)
+            snap = self._snapshot(d)                  # the page (and its notes) can be brought back with Undo
+            d.delete_page(n)
+            if snap:
+                self._record(e, ("pdel", n, snap))
+            else:                                     # too large to snapshot: Undo stops before this point
+                e["hist"].clear()
+                e["redo"].clear()
             self._dirty(path, e)
-            pdf_log(f"delete page {int(n) + 1} file={os.path.basename(path)}")
+            pdf_log(f"delete page {n + 1} file={os.path.basename(path)}")
             return {"err": None}
 
-    def page_resize(self, path, n, width, height):
+    def _resize(self, page, w, h):
         """Change the size of one page. The top-left corner stays where it is."""
+        mb = page.mediabox                          # raw PDF box (origin bottom-left)
+        rot = page.rotation
+        rw, rh = (h, w) if rot in (90, 270) else (w, h)
+        cb = page.cropbox
+        if abs(cb.width - mb.width) > 1 or abs(cb.height - mb.height) > 1:
+            raise ValueError("this page has a crop area, so it cannot be resized here")
+        page.set_mediabox(self.fz.Rect(mb.x0, mb.y1 - rh, mb.x0 + rw, mb.y1))
+        if abs(page.rect.width - w) > 1 or abs(page.rect.height - h) > 1:
+            page.set_mediabox(mb)
+            raise RuntimeError("this page could not be resized")
+
+    def page_resize(self, path, n, width, height):
         with self.lock:
             e = self._entry(path)
-            page = e["doc"][int(n)]
+            n = int(n)
+            page = e["doc"][n]
             w, h = self._size(width), self._size(height)
-            mb = page.mediabox                      # raw PDF box (origin bottom-left)
-            rot = page.rotation
-            rw, rh = (h, w) if rot in (90, 270) else (w, h)
-            cb = page.cropbox
-            if abs(cb.width - mb.width) > 1 or abs(cb.height - mb.height) > 1:
-                raise ValueError("this page has a crop area, so it cannot be resized here")
-            page.set_mediabox(self.fz.Rect(mb.x0, mb.y1 - rh, mb.x0 + rw, mb.y1))
-            if abs(page.rect.width - w) > 1 or abs(page.rect.height - h) > 1:
-                page.set_mediabox(mb)
-                raise RuntimeError("this page could not be resized")
+            ow, oh = float(page.rect.width), float(page.rect.height)
+            self._resize(page, w, h)
+            self._record(e, ("pres", n, ow, oh, w, h))
             self._dirty(path, e)
-            pdf_log(f"resize page {int(n) + 1} to {w:.0f}x{h:.0f} file={os.path.basename(path)}")
+            pdf_log(f"resize page {n + 1} to {w:.0f}x{h:.0f} file={os.path.basename(path)}")
             return {"err": None}
 
     # ---- images and formatted text (both are Stamp annotations that can be moved / resized / edited)
@@ -2239,24 +2594,34 @@ class PdfStore:
     def obj_add(self, path, n, b):
         with self.lock:
             e = self._entry(path)
-            page = e["doc"][int(n)]
+            n = int(n)
+            page = e["doc"][n]
             kind = "text" if b.get("kind") == "text" else "image"
             rect = self._unrot_rect(page, b["rect"])
-            a = self._add_image_annot(page, rect, self._png(b))
-            self._stamp_info(a, kind, b.get("meta") or {})
+            spec = {"k": "stamp", "rect": self._rl(rect), "png": self._png(b), "skind": kind,
+                    "meta": b.get("meta") or {}}
+            a = self._create(page, spec)
             xref = a.xref
+            self._record(e, ("add", self._reg(e, xref, spec), n))
             self._dirty(path, e)
-            pdf_log(f"add {kind} object xref={xref} page={int(n) + 1} file={os.path.basename(path)}")
+            pdf_log(f"add {kind} object xref={xref} page={n + 1} file={os.path.basename(path)}")
             return {"xref": xref, "err": None}
 
     def obj_set(self, path, n, b):
         """Move / resize an object (no 'png'), or replace it with a new picture of itself (with 'png')."""
         with self.lock:
             e = self._entry(path)
-            page = e["doc"][int(n)]
-            a = page.load_annot(int(b["xref"]))
+            n = int(n)
+            page = e["doc"][n]
+            old_xref = int(b["xref"])
+            a = page.load_annot(old_xref)
             if a is None:
                 raise RuntimeError("that object no longer exists")
+            uid = self._uid_of(e, page, old_xref)          # state BEFORE the change, for Undo
+            before = None
+            if uid is not None and e["specs"].get(uid):
+                before = dict(e["specs"][uid])
+                before["rect"] = list(before["rect"]) if "rect" in before else None
             rect = self._unrot_rect(page, b["rect"])
             try:
                 title = (a.info or {}).get("title")
@@ -2281,8 +2646,38 @@ class PdfStore:
                     except Exception:
                         pass
                     xref = new.xref
+            if uid is not None and before is not None and before.get("k") == "stamp":
+                after = dict(before)
+                after["rect"] = self._rl(rect)
+                if b.get("png"):
+                    after["png"], after["meta"], after["skind"] = self._png(b), b.get("meta") or {}, kind
+                e["x2u"].pop(old_xref, None)
+                e["x2u"][int(xref)] = uid
+                e["u2x"][uid] = int(xref)
+                e["specs"][uid] = after
+                self._record(e, ("set", uid, n, before, after))
             self._dirty(path, e)
             return {"xref": xref, "err": None}
+
+    def obj_dup(self, path, n, b):
+        """Ctrl+D: a copy of a text box / image, a little to the right and below."""
+        with self.lock:
+            e = self._entry(path)
+            n = int(n)
+            page = e["doc"][n]
+            uid = self._uid_of(e, page, int(b["xref"]))
+            spec = e["specs"].get(uid) if uid is not None else None
+            if not spec or spec.get("k") != "stamp":
+                raise RuntimeError("this object cannot be copied")
+            spec = dict(spec)
+            r = spec["rect"]
+            spec["rect"] = [r[0] + 14.0, r[1] + 14.0, r[2] + 14.0, r[3] + 14.0]
+            a = self._create(page, spec)
+            uid2 = self._reg(e, a.xref, spec)
+            self._record(e, ("add", uid2, n))
+            self._dirty(path, e)
+            return {"xref": a.xref, "kind": spec.get("skind", "image"), "vrect": self._annot_visible(page, a.rect),
+                    "meta": spec.get("meta") or None, "err": None}
 
     def _write(self, path, data):
         """Write bytes into the original file. Returns None or an error string."""
@@ -2505,12 +2900,20 @@ class LectureServer:
                         a.q_cmds.put(("extend", body.get("minutes")))
                     elif path == "/speed":
                         a.q_cmds.put(("speed", body.get("v")))
+                    elif path == "/invert":
+                        a.q_cmds.put(("invert", bool(body.get("on"))))
                     elif path == "/keys":
                         a.q_cmds.put(("keys", body.get("keys")))
                     elif path == "/layout":
                         a.q_cmds.put(("layout", body.get("split"), body.get("swap")))
                     elif path == "/annot":
                         return self._json(srv.store.add(self._pdf_path(body["doc"]), int(body["page"]), body))
+                    elif path == "/undo":
+                        return self._json(srv.store.undo(self._pdf_path(body["doc"])))
+                    elif path == "/redo":
+                        return self._json(srv.store.redo(self._pdf_path(body["doc"])))
+                    elif path == "/obj_dup":
+                        return self._json(srv.store.obj_dup(self._pdf_path(body["doc"]), int(body["page"]), body))
                     elif path == "/annot_del":
                         return self._json(srv.store.delete(self._pdf_path(body["doc"]), int(body["page"]),
                                                            body["xref"]))
@@ -2540,8 +2943,9 @@ class LectureServer:
         return f"http://127.0.0.1:{self.port}{path}?k={self.token}"
 
 
-def run_player(url, aux=False):
-    """Alag process: fullscreen, always-on-top lecture window (Edge WebView2)."""
+def run_player(url, aux=False, normal=False):
+    """Alag process: the study room (Edge WebView2).
+    Tapasya: fullscreen + always-on-top.  Sangharsh (normal=True): an ordinary resizable window."""
     try:
         os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
             "--autoplay-policy=no-user-gesture-required --disable-web-security "
@@ -2550,6 +2954,13 @@ def run_player(url, aux=False):
         if aux:       # sound-only helper: a tiny window outside the screen (the lock screen covers it anyway)
             webview.create_window("StudyLock audio", url, width=240, height=240, x=-3000, y=-3000,
                                   frameless=True, background_color="#0d1117", easy_drag=False)
+        elif normal:
+            try:
+                webview.create_window("Study Room", url, width=1280, height=800, resizable=True, maximized=True,
+                                      background_color="#0b0d14", easy_drag=False, text_select=False)
+            except TypeError:          # older pywebview without 'maximized'
+                webview.create_window("Study Room", url, width=1280, height=800, resizable=True,
+                                      background_color="#0b0d14", easy_drag=False, text_select=False)
         else:
             webview.create_window("Study Lecture", url, fullscreen=True, on_top=True,
                                   background_color="#0b0d14", easy_drag=False, text_select=False)
@@ -2678,15 +3089,7 @@ class Updater:
 
 
 # ----------------------------------------------------------------- UI widgets
-BTN_KINDS = {
-    "primary":   (ACC, "#ffffff", ACC_H),
-    "violet":    (VIOLET, "#ffffff", "#b68cff"),
-    "secondary": (SURFACE2, TEXT, "#30363d"),
-    "danger":    ("#3d1417", DANGER, "#59191d"),
-    "success":   ("#10361c", GOOD, "#17502a"),
-    "warn":      ("#3b2a08", WARN, "#563d0c"),
-}
-DIS_BG, DIS_FG = "#1b2028", "#5b626c"
+# (button colours live in THEMES / BTN_KINDS at the top of the file)
 
 
 def round_rect(cv, x1, y1, x2, y2, r, **kw):
@@ -2706,7 +3109,7 @@ class Btn(tk.Canvas):
         self._r = radius
         self._padx, self._pady = padx, pady
         self._font = tkfont.Font(family=FONT, size=size, weight="bold")
-        self._colors = BTN_KINDS[kind]
+        self._kind = kind
         try:
             pbg = parent.cget("bg")
         except Exception:
@@ -2727,7 +3130,7 @@ class Btn(tk.Canvas):
         mw, mh = self._min_size()
         w = event.width if event is not None else max(self.winfo_width(), mw)
         h = event.height if event is not None else max(self.winfo_height(), mh)
-        c_bg, c_fg, c_hv = self._colors
+        c_bg, c_fg, c_hv = BTN_KINDS[self._kind]
         bg = (c_hv if self._hover else c_bg) if self.enabled else DIS_BG
         fg = c_fg if self.enabled else DIS_FG
         self.delete("all")
@@ -2759,7 +3162,7 @@ class Btn(tk.Canvas):
             self._draw()
 
     def set_kind(self, kind):
-        self._colors = BTN_KINDS[kind]
+        self._kind = kind
         self._draw()
 
 
@@ -2774,7 +3177,8 @@ def card(parent, title=None, pad=16):
     return outer, inner
 
 
-def make_entry(parent, var, size=11, accent=ACC):
+def make_entry(parent, var, size=11, accent=None):
+    accent = accent or ACC
     return tk.Entry(parent, textvariable=var, bg=SURFACE2, fg=TEXT, insertbackground=TEXT,
                     relief="flat", font=(FONT, size), highlightthickness=1,
                     highlightbackground=BORDER, highlightcolor=accent)
@@ -2800,7 +3204,8 @@ def page_header(parent, title, subtitle):
 class Stepper(tk.Frame):
     """Label + [-] value [+] number input."""
 
-    def __init__(self, parent, label, value, lo, hi, step=1, bg=SURFACE, command=None):
+    def __init__(self, parent, label, value, lo, hi, step=1, bg=None, command=None):
+        bg = bg or SURFACE
         super().__init__(parent, bg=bg)
         self.lo, self.hi, self.step, self.command = lo, hi, step, command
         self.var = tk.StringVar(value=str(value))
@@ -2840,7 +3245,8 @@ class Stepper(tk.Frame):
 class Ring(tk.Canvas):
     """Circular progress timer."""
 
-    def __init__(self, parent, size=250, thick=12, bg=SURFACE, color=ACC):
+    def __init__(self, parent, size=250, thick=12, bg=None, color=None):
+        bg, color = bg or SURFACE, color or ACC
         super().__init__(parent, width=size, height=size, bg=bg, highlightthickness=0)
         self.size = size
         p = thick / 2 + 3
@@ -2852,7 +3258,8 @@ class Ring(tk.Canvas):
         self.sub = self.create_text(size / 2, size / 2 + size * 0.17, text="", fill=MUTED,
                                     font=(FONT, max(8, int(size / 24)), "bold"))
 
-    def set(self, frac, text, sub="", color=ACC):
+    def set(self, frac, text, sub="", color=None):
+        color = color or ACC
         frac = max(0.0, min(1.0, frac))
         self.itemconfigure(self.arc, extent=-359.9 * frac, outline=color)
         self.itemconfigure(self.t, text=text)
@@ -2862,7 +3269,8 @@ class Ring(tk.Canvas):
 class Bar(tk.Canvas):
     """Thin horizontal progress bar."""
 
-    def __init__(self, parent, height=10, bg=SURFACE, color=GOOD):
+    def __init__(self, parent, height=10, bg=None, color=None):
+        bg, color = bg or SURFACE, color or GOOD
         super().__init__(parent, height=height, bg=bg, highlightthickness=0)
         self.h, self.frac, self.color = height, 0.0, color
         self.bind("<Configure>", lambda e: self.redraw())
@@ -2898,7 +3306,8 @@ CALC_OPERATORS = ("+", "-", "*", "/", "^", "%", "!")
 class CalcPanel(tk.Frame):
     """Scientific calculator. Type in the box (Enter = equals) or use the keys."""
 
-    def __init__(self, parent, bg=SURFACE, accent=ACC):
+    def __init__(self, parent, bg=None, accent=None):
+        bg, accent = bg or SURFACE, accent or ACC
         super().__init__(parent, bg=bg)
         self.bg, self.accent = bg, accent
         self.deg, self.ans, self.fresh, self.result = True, 0.0, False, ""
@@ -3061,6 +3470,8 @@ class SessionView(tk.Frame):
         self.btn_resume = Btn(li, "Resume", app.resume_session, "success", size=11, pady=11)
         self.btn_skip = Btn(li, "Skip break", app.skip_break, "secondary")
         self.btn_prayer = Btn(li, "Prayer break", app.pause_session, "warn")
+        self.btn_plus = Btn(li, "+10 min", lambda: app.extend_session(10), "secondary")
+        self.btn_room = Btn(li, "Open study room", app.reopen_room, "secondary")
         self.btn_end = Btn(li, "End session", app.stop_session, "danger")
 
         # ---- right column
@@ -3268,17 +3679,28 @@ class SessionView(tk.Frame):
 
     # ---- rendering (called every tick)
     def _layout_buttons(self, key):
+        """key = (state, strict). state: idle | break | paused | free | free_room.
+        'free' / 'free_room' only exist in Sangharsh mode (a running focus session without a lock)."""
         if key == self._btnkey:
             return
         self._btnkey = key
-        for b in (self.btn_resume, self.btn_skip, self.btn_prayer, self.btn_end):
+        state, strict = key
+        for b in (self.btn_resume, self.btn_skip, self.btn_prayer, self.btn_plus, self.btn_room, self.btn_end):
             b.pack_forget()
-        if key == "break":
+        self.btn_prayer.set_text("Prayer break" if strict else "Pause")
+        if state == "break":
             self.btn_skip.pack(fill="x", pady=(8, 0))
             self.btn_prayer.pack(fill="x", pady=(8, 0))
             self.btn_end.pack(fill="x", pady=(8, 0))
-        elif key == "paused":
+        elif state == "paused":
             self.btn_resume.pack(fill="x", pady=(8, 0))
+            self.btn_end.pack(fill="x", pady=(8, 0))
+        elif state in ("free", "free_room"):
+            self.btn_prayer.pack(fill="x", pady=(8, 0))
+            self.btn_plus.pack(fill="x", pady=(8, 0))
+            if state == "free_room":
+                self.btn_room.set_text("Restart audio" if self.app.player_helper else "Open study room")
+                self.btn_room.pack(fill="x", pady=(8, 0))
             self.btn_end.pack(fill="x", pady=(8, 0))
 
     def render(self):
@@ -3291,6 +3713,12 @@ class SessionView(tk.Frame):
             frac = 1 - rem / max(1, app.phase_total)
             vals = (frac, ms(rem), "FOCUS", self.accent,
                     f"Focus \u00b7 session {app.cycle} of {app.cycles}")
+            if not app.lock_enabled():            # Sangharsh: the window stays usable, with its own controls
+                room = bool(app.player_kind) and app.player is None
+                key = "free_room" if room else "free"
+                if room:
+                    vals = vals[:4] + (vals[4] + ("\nThe study window is closed. Press the button below "
+                                                  "to open it again."),)
         elif mine and app.phase == "break":
             rem = max(0.0, app.phase_end - time.time())
             frac = 1 - rem / max(1, app.phase_total)
@@ -3312,16 +3740,17 @@ class SessionView(tk.Frame):
             else:
                 msg = "Ready when you are."
             vals = (0.0, f"{mins:02d}:00", "READY", self.accent, msg)
-        if vals == self._last:
+        sig = (vals, key, app.lock_enabled())
+        if sig == self._last:
             return
-        self._last = vals
+        self._last = sig
         frac, text, sub, color, status = vals
         self.ring.set(frac, text, sub, color)
         self.lbl_status.config(text=status, fg=status_fg)
         idle = app.phase == "idle"
         self.btn_start.enable(idle)
         self.btn_start.set_text("Start session" if idle else "Session in progress")
-        self._layout_buttons(key)
+        self._layout_buttons((key, app.lock_enabled()))
 
 
 class StopwatchView(tk.Frame):
@@ -3505,9 +3934,46 @@ class ProgressView(tk.Frame):
                            font=(FONT, 8, "bold" if is_today else "normal"))
 
 
+# ----------------------------------------------------------------- live recolouring (Invert colors)
+COLOR_OPTS = ("bg", "fg", "background", "foreground", "activebackground", "activeforeground",
+              "highlightbackground", "highlightcolor", "insertbackground", "selectbackground",
+              "selectforeground", "troughcolor", "disabledforeground", "selectcolor", "readonlybackground")
+
+
+def recolor(widget, mp):
+    """Walk the whole widget tree (main window AND the lock screen) and swap every colour found in `mp`."""
+    try:
+        keys = widget.keys()
+    except Exception:
+        keys = ()
+    for opt in COLOR_OPTS:
+        if opt in keys:
+            try:
+                cur = str(widget.cget(opt)).lower()
+                if cur in mp:
+                    widget.configure(**{opt: mp[cur]})
+            except Exception:
+                pass
+    if isinstance(widget, Btn):
+        widget._draw()                       # buttons repaint themselves from BTN_KINDS
+    elif isinstance(widget, Bar):
+        widget.redraw()
+    elif isinstance(widget, tk.Canvas):
+        for item in widget.find_all():
+            for opt in ("fill", "outline"):
+                try:
+                    cur = str(widget.itemcget(item, opt)).lower()
+                    if cur in mp:
+                        widget.itemconfigure(item, **{opt: mp[cur]})
+                except Exception:
+                    pass
+    for child in widget.winfo_children():
+        recolor(child, mp)
+
+
 # ----------------------------------------------------------------- application
 LOCK_ATTRS = ("l_ring", "l_msg", "l_entry", "l_lb", "l_count", "l_play", "l_vol", "lv_doubt", "l_prayer",
-              "l_extra", "v_ext", "calc_box", "l_audio_lbl")
+              "l_extra", "v_ext", "calc_box", "l_audio_lbl", "l_inv")
 
 
 class App:
@@ -3519,6 +3985,7 @@ class App:
     def __init__(self, root):
         self.root = root
         self.data = load_data()
+        set_theme("light" if self.data["settings"].get("invert") else "dark")
         self.file_audio = Audio()
         self.yt_audio = YtAudio()
         self.blocker = KeyBlocker()
@@ -3556,10 +4023,11 @@ class App:
         self.lec_queue = []          # [{"url", "id", "t0"}] for the running lecture session
         self.lec_pos = {}            # live positions reported by the player {video id: seconds}
         self.lec_list_dirty = False
+        self.player_closed = False   # Sangharsh: the user closed the study window on purpose
 
         root.title(APP_NAME)
-        root.geometry("1060x740")
-        root.minsize(980, 680)
+        root.geometry("1060x780")
+        root.minsize(980, 720)
         root.configure(bg=BG)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
 
@@ -3585,7 +4053,8 @@ class App:
             if vid and vid not in self.data["settings"]["lecture"]["titles"]:
                 self.fetch_title(vid)
         self.refresh_progress()
-        dark_titlebar(root)
+        dark_titlebar(root, THEME == "dark")
+        self.sync_mode_ui()
         self.show_page("self")
         if self.updater.frozen:
             root.after(5000, self.updater.check)       # quiet check a few seconds after start
@@ -3601,6 +4070,20 @@ class App:
         tk.Label(logo, text=APP_NAME, bg=SIDEBAR, fg=TEXT, font=(FONT, 18, "bold")).pack(anchor="w")
         tk.Label(logo, text="Deep focus sessions", bg=SIDEBAR, fg=MUTED, font=(FONT, 9)).pack(anchor="w", pady=(2, 0))
 
+        mf = tk.Frame(side, bg=SIDEBAR)
+        mf.pack(fill="x", padx=14, pady=(0, 14))
+        tk.Label(mf, text="MODE", bg=SIDEBAR, fg=MUTED, font=(FONT, 8, "bold")).pack(anchor="w", padx=2)
+        self.mode_btns = {}
+        mrow = tk.Frame(mf, bg=SIDEBAR)
+        mrow.pack(fill="x", pady=(4, 0))
+        for k, label in (("tapasya", "Tapasya"), ("sangharsh", "Sangharsh")):
+            b = Btn(mrow, label, lambda k=k: self.switch_tmode(k), "secondary", size=9, padx=6, pady=7)
+            b.pack(side="left", fill="x", expand=True, padx=(0, 4 if k == "tapasya" else 0))
+            self.mode_btns[k] = b
+        self.lbl_mode = tk.Label(mf, text="", bg=SIDEBAR, fg=MUTED, font=(FONT, 8), wraplength=190,
+                                 justify="left", anchor="w")
+        self.lbl_mode.pack(fill="x", padx=2, pady=(6, 0))
+
         self.nav = {}
         for key, label in (("self", "Self Study"), ("lecture", "Lecture"), ("calc", "Calculator"),
                            ("stopwatch", "Stopwatch"), ("progress", "Progress")):
@@ -3613,6 +4096,8 @@ class App:
         self.upd_lbl = tk.Label(side, text="", bg=SIDEBAR, fg=MUTED, font=(FONT, 8), wraplength=190,
                                 justify="left", anchor="w")
         self.upd_lbl.pack(side="bottom", fill="x", padx=16, pady=(0, 6))
+        self.inv_btn = Btn(side, "Invert colors", self.toggle_invert, "secondary", size=9, padx=12, pady=7)
+        self.inv_btn.pack(side="bottom", fill="x", padx=14, pady=(0, 8))
         inner = tk.Frame(box, bg=SURFACE, padx=14, pady=12)
         inner.pack(fill="x", padx=1, pady=1)
         tk.Label(inner, text="TODAY", bg=SURFACE, fg=MUTED, font=(FONT, 8, "bold")).pack(anchor="w")
@@ -3651,7 +4136,7 @@ class App:
         if key == self.current_page:
             return
         row, bar, lab = self.nav[key]
-        c = "#0d1117" if on else SIDEBAR
+        c = BG if on else SIDEBAR
         for wdg in (row, bar, lab):
             wdg.config(bg=c)
 
@@ -3667,6 +4152,92 @@ class App:
             bar.config(bg=(VIOLET if k == "lecture" else ACC) if active else SIDEBAR)
         if name == "progress":
             self.prog_view.refresh()
+
+    # ---------- Tapasya / Sangharsh
+    @property
+    def tmode(self):
+        m = self.data["settings"].get("tmode")
+        return m if m in ("tapasya", "sangharsh") else "tapasya"
+
+    def lock_enabled(self):
+        """The ONE switch for every lock-related behaviour: lock screen, key blocker, topmost full-screen
+        player, 'cannot quit while studying'. Sangharsh mode never touches any of them."""
+        return self.tmode == "tapasya"
+
+    def sync_mode_ui(self):
+        for k, b in self.mode_btns.items():
+            b.set_kind(("primary" if k == "tapasya" else "success") if k == self.tmode else "secondary")
+        self.lbl_mode.config(
+            text=("Tapasya: strict. The screen locks during focus time." if self.lock_enabled()
+                  else "Sangharsh: free. No lock, use your computer normally."))
+        self.inv_btn.set_text("Normal colors" if THEME == "light" else "Invert colors")
+
+    def switch_tmode(self, key):
+        if key == self.tmode or key not in ("tapasya", "sangharsh"):
+            return
+        if key == "sangharsh" and self.phase != "idle":
+            messagebox.showinfo(APP_NAME, "A session is running, so Tapasya mode cannot be switched off now.\n"
+                                          "Finish or end the session first. (Sangharsh to Tapasya is always allowed.)")
+            return
+        self.data["settings"]["tmode"] = key
+        save_data(self.data)
+        self.sync_mode_ui()
+        for v in self.views.values():
+            v._last = None
+        if key == "tapasya" and (self.phase == "study" or (self.phase == "paused" and self.resume_phase == "study")):
+            self.engage_lock()          # a Sangharsh session that is already running becomes strict now
+
+    def engage_lock(self):
+        """Sangharsh -> Tapasya in the middle of a focus session: lock the screen right away."""
+        if self.lock:
+            return
+        self._kill_player()                       # the normal-window player is replaced by the full-screen one
+        self.player_closed = False
+        self.player_fail = 0
+        self.player_started = 0                   # lecture_tick() starts the full-screen player at once
+        self.open_lock()
+        if self.player_kind:
+            self.l_msg.config(text="Opening your study room\u2026 (2\u20135 seconds)")
+        self.root.withdraw()
+
+    def _kill_player(self):
+        if self.player is not None:
+            try:
+                if self.player.poll() is None:
+                    self.player.terminate()
+            except Exception:
+                pass
+        self.player = None
+
+    def reopen_room(self):
+        """Sangharsh: open the study window again after the user closed it."""
+        if self.phase not in ("study", "paused") or not self.player_kind:
+            return
+        self.player_closed = False
+        self.player_fail = 0
+        self.launch_player()
+
+    # ---------- invert colors
+    def toggle_invert(self):
+        self.set_invert(THEME == "dark")
+
+    def set_invert(self, on):
+        on = bool(on)
+        new = "light" if on else "dark"
+        self.data["settings"]["invert"] = on
+        if new != THEME:
+            mp = theme_map(THEME, new)
+            set_theme(new)
+            recolor(self.root, mp)               # main window and (if open) the lock screen
+            for k, v in self.views.items():
+                v.accent = ACC if k == "self" else VIOLET
+                v._last = None
+            self.prog_view.refresh()
+            dark_titlebar(self.root, new == "dark")
+            self.sync_mode_ui()
+            if self.lock and hasattr(self, "l_inv"):
+                self.l_inv.set_text("Normal colors" if on else "Invert colors")
+        save_data(self.data)
 
     # ---------- data / progress
     def secs(self, d):
@@ -3955,6 +4526,8 @@ class App:
                     self.sync_audio_buttons()
                 elif c[1] == "volume" and c[2] is not None:
                     self.on_volume(c[2])
+            elif isinstance(c, tuple) and c[0] == "invert":
+                self.set_invert(c[1])
             elif isinstance(c, tuple) and c[0] == "yterr":
                 self.yt_audio.err = (f"YouTube could not play this video (error {c[1]}). "
                                      "The owner may have blocked embedding - try another link.")
@@ -4024,13 +4597,20 @@ class App:
             if self.yt_audio.loaded:
                 extra += "Your YouTube audio will play in the background (no video) and repeat.\n"
             extra += "\n"
-        if not messagebox.askyesno(
-                "Start focus session",
-                f"Your screen will be locked for {study} minutes (strict mode: no exit before the timer ends).\n"
-                f"Then a {brk} minute break. {cyc} session(s) in total.\n\n{extra}"
-                "Prayer break pauses the timer, video and audio at any time (the screen stays locked).\n"
-                "Emergency exit: Ctrl+Alt+Del or Ctrl+Shift+Esc, open Task Manager and end StudyLock.\n\n"
-                "Start now?"):
+        if self.lock_enabled():
+            ask_title = "Start focus session"
+            ask_text = (f"Your screen will be locked for {study} minutes (strict mode: no exit before the timer ends).\n"
+                        f"Then a {brk} minute break. {cyc} session(s) in total.\n\n{extra}"
+                        "Prayer break pauses the timer, video and audio at any time (the screen stays locked).\n"
+                        "Emergency exit: Ctrl+Alt+Del or Ctrl+Shift+Esc, open Task Manager and end StudyLock.\n\n"
+                        "Start now?")
+        else:
+            ask_title = "Start focus session (Sangharsh mode)"
+            ask_text = (f"Focus time: {study} minutes, then a {brk} minute break. {cyc} session(s) in total.\n\n"
+                        f"{extra.replace('full-screen reader', 'normal-window reader').replace('full screen.', 'in a normal window.')}"
+                        "Sangharsh mode: nothing is locked. You can use your computer normally and "
+                        "pause or end the session at any time.\n\nStart now?")
+        if not messagebox.askyesno(ask_title, ask_text):
             self.lec_active = False
             self.player_kind = None
             self.player_helper = False
@@ -4045,7 +4625,9 @@ class App:
         self.start_study()
 
     def enter_study_screen(self):
-        self.open_lock()
+        self.player_closed = False
+        if self.lock_enabled():
+            self.open_lock()
         if self.player_kind:
             self.player_fail = 0
             self.launch_player()
@@ -4055,7 +4637,8 @@ class App:
         elif self.mode == "self" and self.audio.loaded and not self.audio.playing:
             self.audio.start()
             self.sync_audio_buttons()
-        self.root.withdraw()
+        if self.lock_enabled():
+            self.root.withdraw()            # Tapasya: the lock screen / full-screen room owns the display
 
     def start_study(self):
         self.phase = "study"
@@ -4196,7 +4779,13 @@ class App:
             self.finish_break()
 
     def stop_session(self):
-        if self.phase in ("break", "paused") and messagebox.askyesno(APP_NAME, "End the session now?"):
+        if self.lock_enabled():
+            allowed = self.phase in ("break", "paused")              # Tapasya: exactly as before
+        else:
+            allowed = self.phase in ("study", "break", "paused")      # Sangharsh: any time
+        if allowed and messagebox.askyesno(APP_NAME, "End the session now?"):
+            if not self.lock_enabled():
+                self.leave_study_screen()                            # close the study window, save PDF edits
             self.end_all("Session ended.")
 
     def end_all(self, msg):
@@ -4288,6 +4877,7 @@ class App:
                            "title": lec["titles"].get(it["id"], ""), "done": it["id"] in lec["done"]} for it in q],
                 "split": lec.get("split", 55), "swap": lec.get("swap", False),
                 "speed": lec.get("speed", 1.0), "keys": self.data["settings"].get("keys", {}),
+                "tmode": self.tmode, "invert": bool(self.data["settings"].get("invert")),
                 "phase": self.phase, "phase_end": self.phase_end * 1000,
                 "paused_rem": self.paused_rem, "phase_total": self.phase_total,
                 "cycle": self.cycle, "cycles": self.cycles,
@@ -4310,6 +4900,8 @@ class App:
         cmd += ["--player", self.server.url("/")]
         if self.player_helper:
             cmd.append("--aux")
+        if not self.lock_enabled():
+            cmd.append("--normal")          # Sangharsh: ordinary resizable window, not full-screen / always-on-top
         self.player_started = time.time()
         try:
             self.player = subprocess.Popen(cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -4350,7 +4942,11 @@ class App:
             ran = now - self.player_started
             self.player = None
             self.player_fail = self.player_fail + 1 if ran < 10 else 0
+            if not self.lock_enabled():
+                self.player_closed = True           # Sangharsh: the user is free to close the window
         if self.player is None:
+            if not self.lock_enabled():
+                return False                        # Sangharsh never forces the window back (button: Open study room)
             if self.player_fail < 3:
                 if now - self.player_started > 2:
                     self.launch_player()
@@ -4411,8 +5007,8 @@ class App:
     def _lock_layout_center(self, w, accent):
         box = tk.Frame(w, bg=LOCK_BG)
         box.place(relx=0.5, rely=0.5, anchor="center")
-        tk.Label(box, text="SELF STUDY" if self.mode == "self" else "LECTURE", bg=LOCK_BG, fg=accent,
-                 font=(FONT, 13, "bold")).pack(pady=(0, 10))
+        tk.Label(box, text=("SELF STUDY" if self.mode == "self" else "LECTURE") + "  \u00b7  TAPASYA", bg=LOCK_BG,
+                 fg=accent, font=(FONT, 13, "bold")).pack(pady=(0, 10))
         self.l_ring = Ring(box, size=300, thick=14, bg=LOCK_BG, color=accent)
         self.l_ring.pack()
         if self.player_kind and not self.player_helper:
@@ -4447,6 +5043,9 @@ class App:
             Btn(bottom, "Retry player", self.retry_player, "secondary").pack(side="left", padx=(0, 12))
         self._prayer_btn(bottom).pack(side="left")
         Btn(bottom, "Calculator", self.toggle_lock_calc, "secondary").pack(side="left", padx=(12, 0))
+        self.l_inv = Btn(bottom, "Normal colors" if THEME == "light" else "Invert colors", self.toggle_invert,
+                         "secondary")
+        self.l_inv.pack(side="left", padx=(12, 0))
 
         erow = tk.Frame(box, bg=LOCK_BG)
         erow.pack(pady=(16, 0))
@@ -4530,9 +5129,9 @@ class App:
         self.root.after(200, self.tick)
 
     def on_close(self):
-        if self.phase == "study":
-            return
-        if self.phase in ("break", "paused") and not messagebox.askyesno(APP_NAME, "A session is running. Quit anyway?"):
+        if self.phase == "study" and self.lock_enabled():
+            return                                   # Tapasya: no quitting while a focus session runs
+        if self.phase != "idle" and not messagebox.askyesno(APP_NAME, "A session is running. Quit anyway?"):
             return
         self.stop_player()
         self.flush_pdf_notices()
@@ -4550,7 +5149,7 @@ def main():
         except Exception:
             pass
     if "--player" in sys.argv:
-        run_player(sys.argv[sys.argv.index("--player") + 1], aux="--aux" in sys.argv)
+        run_player(sys.argv[sys.argv.index("--player") + 1], aux="--aux" in sys.argv, normal="--normal" in sys.argv)
         return
     root = tk.Tk()
     App(root)

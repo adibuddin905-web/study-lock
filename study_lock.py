@@ -18,6 +18,12 @@ Two operating modes (sidebar, MODE):
                 other way round (a running Tapasya session cannot be unlocked).
 'Invert colors' (sidebar and lock screen) flips the whole interface between dark and light.
 
+PDF reading in both modes: 'Open PDF' in the study room (any PDF from the PC), 'Read PDF' on the lock screen,
+'Read a PDF from my PC' in the Sangharsh window. Every PDF remembers its last page and zoom.
+DOUBT SOLVING (Tapasya only): a study-only browser inside the study room. The program checks every question,
+searches itself, shows only allow-listed study sites as clean pages and only approved study videos.
+Anything it cannot recognise as study material is refused with a short message.
+
 Needs Python 3.9+ (Windows). The study room uses 'pywebview' (Edge WebView2) and 'pymupdf'
 (PDF engine); the GitHub build installs both for you.
 Run:  pythonw study_lock.py
@@ -26,6 +32,9 @@ import sys, os, json, time, ctypes, re, queue, secrets, threading, subprocess, c
 import http.server
 import urllib.parse
 import urllib.request
+import urllib.error
+import html
+from html.parser import HTMLParser
 from collections import OrderedDict
 import datetime as dt
 import tkinter as tk
@@ -298,6 +307,8 @@ def default_settings():
         "tmode": "tapasya",          # tapasya = strict lock, sangharsh = normal use without any lock
         "invert": False,             # inverted (light) interface
         "keys": {},
+        "pdf_pos": {},               # {pdf path: {"page": n, "zoom": z}} last-read position of every PDF
+        "ds": {"domains": [], "channels": []},     # Doubt Solving allow-lists (empty = built-in lists)
         "self": {"study": 50, "break": 10, "cycles": 4, "audio": "", "audio_url": "", "volume": 70,
                  "pdfs": [], "pdf_state": {}, "pdf_night": True},
         "lecture": {"study": 50, "break": 10, "cycles": 2, "url": "", "queue": [], "done": [], "titles": {}, "pos": {},
@@ -341,6 +352,12 @@ def load_data():
     if old.get("tmode") in ("tapasya", "sangharsh"):
         new["tmode"] = old["tmode"]
     new["invert"] = bool(old.get("invert", False))
+    if isinstance(old.get("ds"), dict):
+        for k in ("domains", "channels"):
+            v = old["ds"].get(k)
+            new["ds"][k] = [str(x) for x in v if isinstance(x, str)] if isinstance(v, list) else []
+    if isinstance(old.get("pdf_pos"), dict):
+        new["pdf_pos"] = {str(k): v for k, v in old["pdf_pos"].items() if isinstance(v, dict)}
     lec = new["lecture"]
     if not lec.get("queue") and lec.get("url") and parse_youtube(lec["url"])[0]:
         lec["queue"] = [lec["url"]]            # the single link of older versions becomes the first lecture
@@ -723,7 +740,7 @@ button,select,input,textarea{font-family:inherit}
 .keybtn{min-width:96px;border:1px solid var(--line);background:var(--sur2);color:var(--text);border-radius:8px;padding:6px 10px;font-size:12px;font-weight:700;cursor:pointer}
 .keybtn.cap{border-color:var(--accent);color:var(--accent)}
 body.inv{filter:invert(1) hue-rotate(180deg)}
-body.inv #yt,body.inv .page,body.inv #ya{filter:invert(1) hue-rotate(180deg)}  /* video and documents keep their real colours */
+body.inv #yt,body.inv .page,body.inv #ya,body.inv #dsov{filter:invert(1) hue-rotate(180deg)}  /* video and documents keep their real colours */
 #toast{display:none;position:fixed;left:50%;bottom:26px;transform:translateX(-50%);z-index:300;background:#1c2128;border:1px solid var(--line);color:var(--text);padding:10px 16px;border-radius:10px;font-size:13px;max-width:80%;text-align:center;box-shadow:0 8px 30px rgba(0,0,0,.5)}
 </style></head><body>
 <div id="app">
@@ -739,6 +756,8 @@ body.inv #yt,body.inv .page,body.inv #ya{filter:invert(1) hue-rotate(180deg)}  /
   <div class="seg" id="views" style="display:none"><button id="v-video" onclick="setView('video')">Video</button><button id="v-split" class="on" onclick="setView('split')">Split</button><button id="v-pdf" onclick="setView('pdf')">PDF</button></div>
   <button class="b" id="swapb" style="display:none" onclick="doSwap()">Swap sides</button>
   <button class="b" id="vpp" style="display:none" onclick="toggle()">Pause video</button>
+  <button class="b warn" id="dsb" onclick="openDs()" title="Study-only internet: academic searches and study videos">DOUBT SOLVING</button>
+  <button class="b" id="openpdf" onclick="pickPdf()" title="Open any PDF from your computer">Open PDF</button>
   <button class="b" id="invb" onclick="toggleInvert()" title="Invert the colours of the whole interface">Invert</button>
   <button class="b" id="cbtn" onclick="toggleCalc()">Calculator</button>
   <button class="b" id="dbtn" onclick="toggleDrawer()">Doubts</button>
@@ -825,7 +844,8 @@ body.inv #yt,body.inv .page,body.inv #ya{filter:invert(1) hue-rotate(180deg)}  /
  <div id="cbody"><input id="cin" autocomplete="off" placeholder="Type, or use the keys"><div id="cout"></div><div id="cpad"></div><div id="chist"></div></div></div>
 <div id="yaw"><div id="ya"></div></div>
 <div id="ptip"></div>
-<div id="dragcover"></div><div id="toast"></div>
+<div id="dragcover"></div><div id="dsov" style="display:none;position:fixed;left:0;top:0;right:0;bottom:0;z-index:250;background:#0b0d14"><iframe id="dsf" style="border:0;width:100%;height:100%" referrerpolicy="no-referrer"></iframe></div>
+<div id="toast"></div>
 <script>
 var K=new URLSearchParams(location.search).get('k');
 function $(id){return document.getElementById(id);}
@@ -869,6 +889,12 @@ $('pv').addEventListener('mouseenter',function(){hoverPane='pv';});$('pv').addEv
 /* ================= doubts / audio / prayer ================= */
 function prayerToggle(){api(S&&S.phase==='paused'?'/resume':'/pause',{});}
 function toggleInvert(){api('/invert',{on:!(S&&S.invert)});}
+var dsOpen=false,dsAck=false;
+function openDs(){
+ if(dsOpen||!S||S.tmode!=='tapasya')return;
+ api('/ds_open',{}).then(function(r){if(!r||!r.ok)return;dsOpen=true;$('dsf').src=U('/ds');$('dsov').style.display='block';});
+}
+function closeDs(){dsOpen=false;$('dsov').style.display='none';$('dsf').src='about:blank';api('/ds_close',{});}
 function pbLabel(){return (S&&S.tmode==='sangharsh')?'Pause':'Prayer break';}
 function audioToggle(){api('/audio',{cmd:'toggle'});}
 function audioVol(v){api('/audio',{cmd:'volume',v:parseInt(v,10)});}
@@ -1151,6 +1177,12 @@ function updateVisible(P){
   if(t<=mid)curP=n;}
  P.cur=curP;
  if(document.activeElement!==P.pgi)P.pgi.value=String(curP+1);
+ queuePos(P);
+}
+function queuePos(P){
+ if(!P.info||P.dead)return;
+ var d=P.doc,pg=P.cur,z=P.zoom,k=d+':'+pg+':'+z;if(P.lastPos===k)return;
+ clearTimeout(P.pt);P.pt=setTimeout(function(){P.lastPos=k;api('/pdf_pos',{i:d,page:pg,zoom:z});},1200);
 }
 function schedLoad(P){clearTimeout(P.lt);P.lt=setTimeout(function(){updateVisible(P);},120);}
 function pageW(P){return Math.max(240,Math.round((P.scrollEl.clientWidth-36)*P.zoom));}
@@ -1191,15 +1223,20 @@ function makePane(docIdx){
 function zoomBy(P,f){P.zoom=Math.max(0.4,Math.min(4,P.zoom*f));P.zl.textContent=Math.round(P.zoom*100)+'%';relayout(P,true);}
 function openDoc(P,i){
  if(P.info)P.scrollPos[P.doc]=P.scrollEl.scrollTop;
- P.doc=i;P.dsel.value=i;P.info=null;P.hits=[];P.hi=-1;
+ P.doc=i;P.dsel.value=i;P.info=null;P.hits=[];P.hi=-1;P.lastPos=null;
  if(osel&&osel.P===P)clearSel();
  P.pages.forEach(unloadPage);P.pages=[];P.ver=[];P.pagesEl.innerHTML='';
  showMsg(P,'Loading '+S.pdfs[i]+' ...');
  api('/pdfinfo/'+i).then(function(info){
   if(P.doc!==i||P.dead)return;
   if(info.error){showMsg(P,'Could not open this PDF: '+info.error);return;}
+  var sp=(S.pdfpos||[])[i],rp=null;
+  if(P.gotoPage==null&&P.scrollPos[i]==null&&sp&&sp.page!=null){
+   if(sp.zoom&&sp.zoom>0.39&&sp.zoom<4.01){P.zoom=sp.zoom;P.zl.textContent=Math.round(P.zoom*100)+'%';}
+   rp=sp.page;}
   P.info=info;P.msgEl.style.display='none';buildPages(P);
   if(P.gotoPage!=null&&P.pages.length){var gp=Math.max(0,Math.min(P.pages.length-1,P.gotoPage));P.scrollEl.scrollTop=P.pages[gp].el.offsetTop-10;P.gotoPage=null;}
+  else if(rp!=null&&P.pages.length){var rq=Math.max(0,Math.min(P.pages.length-1,rp));P.scrollEl.scrollTop=P.pages[rq].el.offsetTop-10;}
   else P.scrollEl.scrollTop=P.scrollPos[i]||0;
   updateVisible(P);
  }).catch(function(){showMsg(P,'Could not load this PDF.');});
@@ -1248,8 +1285,27 @@ function closePane(P){
  if(panes.length<=1)return;P.dead=true;P.pages.forEach(unloadPage);P.el.remove();panes.splice(panes.indexOf(P),1);
  if(activePane===P)activePane=panes[0];layoutPanes();
 }
-function initPdf(){
- var P=makePane(0);P.w=1;panes.push(P);layoutPanes();buildFmtUI();loadFonts();setTool('hand');openDoc(P,0);
+function refreshDocLists(){
+ panes.forEach(function(P){P.dsel.innerHTML='';
+  S.pdfs.forEach(function(n,i){var o=document.createElement('option');o.value=i;o.textContent=n;P.dsel.appendChild(o);});
+  P.dsel.value=P.doc;P.dsel.style.display=S.pdfs.length>1?'':'none';});
+}
+function pickPdf(){
+ toast('Choose a PDF in the window that opens...',3000);
+ api('/pdf_pick',{}).then(function(r){if(r&&r.index<0)toast('No PDF was added.',2500);}).catch(function(){toast('Could not open the file dialog.',4000);});
+}
+var pdfRev=null;
+function onPdfRev(s){
+ var was=hasPdf;hasPdf=(s.pdfs||[]).length>0;
+ $('views').style.display=(hasVideo&&hasPdf)?'flex':'none';$('swapb').style.display=(hasVideo&&hasPdf)?'':'none';
+ if(hasPdf&&!was){initPdf(Math.max(0,s.pdf_focus));}
+ else if(hasPdf){refreshDocLists();var P=activePane||panes[0];if(P&&s.pdf_focus>=0)openDoc(P,s.pdf_focus);}
+ if(hasPdf&&view==='video')view='split';
+ applyLayout();
+}
+function initPdf(first){
+ first=first||0;
+ var P=makePane(first);P.w=1;panes.push(P);layoutPanes();buildFmtUI();loadFonts();setTool('hand');openDoc(P,first);
  if(S.pdfs.length<2)$('addpane').title='Open a second view of the PDF';
 }
 
@@ -1887,6 +1943,9 @@ function syncQueue(){
 }
 function sync(s){
  S=s;syncPause();
+ if(pdfRev===null)pdfRev=s.pdf_rev||0;else if(s.pdf_rev!==pdfRev){pdfRev=s.pdf_rev;if(dsOpen)closeDs();onPdfRev(s);}
+ $('dsb').style.display=(s.tmode==='tapasya')?'':'none';
+ if(s.ds_pending){if(!dsAck){dsAck=true;api('/ds_ack',{});if(!dsOpen)openDs();}}else dsAck=false;
  document.body.classList.toggle('inv',!!s.invert);var ib=$('invb');if(ib)ib.className='b'+(s.invert?' acc':'');
  if(!prayerPaused)$('pbtn').textContent=pbLabel();if(hasVideo)syncQueue();applyYa();
  if(s.pdf){var sv=$('saved');
@@ -2798,6 +2857,802 @@ class PdfStore:
         return notes
 
 
+# ----------------------------------------------------------------- Doubt Solving (Tapasya): study-only browsing
+# Everything the student sees comes through THIS program: queries are checked here, searches are made by the
+# program (not by a browser), result pages are fetched by the program, cleaned (no scripts, no forms, no embeds),
+# and shown in a sandboxed frame. Only allow-listed sites are fetched, every redirect is re-checked, and videos can
+# only be played if they came out of an approved search. The classifier is a heuristic: when it cannot decide,
+# it says no.
+DS_MSG = "This content is outside Study Mode. Please enter an academic question or study-related topic."
+
+DS_DEFAULT_DOMAINS = [
+    "ncert.nic.in", "ncert.gov.in", "ncertbooks.guru", "cbseacademic.nic.in", "epathshala.nic.in", "diksha.gov.in",
+    "nptel.ac.in", "swayam.gov.in", "wikipedia.org", "britannica.com", "khanacademy.org", "byjus.com",
+    "vedantu.com", "pw.live", "physicswallah.live", "toppr.com", "doubtnut.com", "cuemath.com", "embibe.com",
+    "openstax.org", "libretexts.org", "ck12.org", "hyperphysics.phy-astr.gsu.edu", "physicsclassroom.com",
+    "chemguide.co.uk", "mathsisfun.com", "mathworld.wolfram.com", "geeksforgeeks.org", "brilliant.org",
+    "pubchem.ncbi.nlm.nih.gov", "nasa.gov", "nist.gov", "ocw.mit.edu",
+]
+# sites that talk about everything: their pages must pass the content check too
+DS_GENERAL = ("wikipedia.org", "britannica.com", "wikimedia.org")
+DS_DEFAULT_CHANNELS = [
+    "physics wallah", "physicswallah", "alakh pandey", "khan academy", "vedantu", "unacademy", "byju", "3blue1brown",
+    "crashcourse", "nptel", "organic chemistry tutor", "professor dave explains", "toppr", "magnet brains",
+    "namaste physics", "allen career", "aakash", "doubtnut", "mathologer", "numberphile", "ncert", "cbse",
+    "vedantu 9&10", "vedantu neet", "vedantu jee", "learnohub", "manocha", "neso academy", "mit opencourseware",
+]
+DS_IMAGE_HOSTS = ("wikimedia.org", "wikipedia.org", "i.ytimg.com")
+
+_DS_SUBJECT = """
+physics chemistry mathematics mathematical maths math biology biological chemical scientific science algebra geometry trigonometry calculus statistics probability
+newton newtons force forces velocity acceleration momentum inertia friction gravity gravitation gravitational
+projectile kinematics dynamics torque rotation rotational angular centripetal oscillation oscillations
+simple harmonic motion wave waves sound light optics lens lenses mirror refraction reflection diffraction
+interference polarisation polarization thermodynamics entropy enthalpy heat temperature calorimetry
+electric electricity magnetic magnetism electromagnetic induction capacitor capacitance inductor resistance resistor
+ohm ohms current voltage circuit circuits transformer semiconductor diode transistor nuclear radioactivity radioactive
+atom atoms atomic molecule molecules photon quantum relativity photoelectric
+mole molar molarity molality stoichiometry periodic element elements isotope isotopes valency ionic covalent
+hybridisation hybridization orbital orbitals electron electrons proton neutron equilibrium acid acids base bases
+ph buffer salt salts oxidation reduction redox electrolysis electrochemistry kinetics catalyst catalysis
+organic inorganic alkane alkene alkyne benzene aromatic isomer isomerism polymer polymers hydrocarbon
+alcohol aldehyde ketone carboxylic amine coordination compounds thermochemistry solution solutions colligative
+equation equations quadratic polynomial polynomials integral integrals integration derivative derivatives
+differentiation limit limits continuity matrix matrices determinant determinants vector vectors scalar
+logarithm logarithms exponent exponents permutation permutations combination combinations sequence series
+progression binomial theorem theorems triangle triangles circle circles parabola ellipse hyperbola conic
+sine cosine tangent sin cos tan identities inequality inequalities set sets relation function functions
+mean median mode variance deviation regression
+cell cells mitosis meiosis dna rna gene genes genetics chromosome chromosomes photosynthesis respiration
+enzyme enzymes protein proteins ecosystem ecology evolution heredity inheritance mendel reproduction
+digestion circulation excretion nervous hormone hormones plant plants animal kingdom taxonomy bacteria virus
+immunity tissue tissues organ organs anatomy physiology biodiversity biotechnology pollination fertilisation
+fertilization neuron synapse
+""".split()
+_DS_PHRASES = [
+    "electromagnetic induction", "newton's laws", "laws of motion", "work energy", "simple harmonic",
+    "black hole", "black holes", "chemical bonding", "periodic table", "atomic structure", "chemical reaction",
+    "chemical reactions", "human body", "food chain", "natural selection", "cell division", "ohm's law",
+    "coulomb's law", "gauss law", "kirchhoff", "de broglie", "bohr model", "le chatelier", "game theory",
+    "ideal gas", "kinetic theory", "carnot", "heat engine", "free fall", "escape velocity", "surface tension",
+    "viscosity", "bernoulli", "pascal's law", "archimedes", "snell's law", "total internal reflection",
+    "p block", "d block", "s block", "haloalkanes", "carbon compounds", "linear equations", "arithmetic progression",
+    "coordinate geometry", "pair of linear equations", "real numbers", "number system", "mensuration",
+    "supply and demand", "gdp", "fundamental rights", "french revolution", "mughal empire", "indian constitution",
+    "freedom struggle", "world war", "industrial revolution", "plate tectonics", "water cycle", "climate change",
+    "parts of speech", "tenses", "data structure", "data structures", "time complexity", "binary search",
+]
+_DS_CURRICULUM = "ncert cbse icse isc jee neet cuet syllabus exemplar textbook pyq mcq".split()
+_DS_CURR_PHRASES = ["board exam", "board exams", "nda exam"]
+_DS_CURR_WEAK = """chapter chapters exercise exercises numerical numericals derivation derive prove proof lemma formula
+formulas formulae definition definitions concept concepts lecture lectures tutorial revision notes""".split()
+_DS_INTENT = """
+explain explanation solve solution solved derive prove calculate find evaluate simplify define meaning difference
+differences why how what example examples diagram numerical doubt understand concept
+""".split()
+_DS_GENERIC_SUBJECT = "history geography civics economics grammar english hindi sanskrit literature computer programming".split()
+_DS_DISTRACT = """
+movie movies cinema netflix hotstar webseries bollywood hollywood tollywood actor actress
+celebrity celebrities gossip trailer trailers song songs lyrics album concert singer rapper dj remix reels reel
+instagram facebook whatsapp snapchat tiktok twitter telegram discord reddit meme memes viral trending vlog vlogs
+prank pranks roast asmr unboxing haul funny comedy joke jokes cartoon cartoons anime manga webtoon
+gaming gamer gameplay walkthrough speedrun streamer minecraft roblox fortnite pubg bgmi freefire gta valorant
+fifa shopping shop buy buying discount coupon coupons flipkart myntra meesho ajio olx ipl wwe horoscope astrology
+dating girlfriend boyfriend
+""".split()
+_DS_DISTRACT_PHRASES = ["web series", "free fire", "among us", "call of duty", "counter strike", "social media", "youtube shorts",
+                        "match highlights", "cricket score", "live score", "movie recommendations", "best movies",
+                        "order online", "online shopping", "music video", "reaction video", "film review", "price list"]
+_DS_HARD = ["porn", "xxx", "nude", "nudes", "onlyfans", "hentai", "casino", "betting", "satta", "dream11",
+            "lottery", "escort", "sex video", "adult video"]
+
+
+def _ds_rx(words, phrases=()):
+    items = sorted(set(list(words) + list(phrases)), key=len, reverse=True)
+    return re.compile(r"(?<![a-z0-9])(?:" + "|".join(re.escape(w) for w in items) + r")(?:s|es)?(?![a-z0-9])")
+
+
+_RX_SUBJECT = _ds_rx(_DS_SUBJECT, _DS_PHRASES)
+_RX_CURR = _ds_rx(_DS_CURRICULUM, _DS_CURR_PHRASES)
+_RX_CURR_WEAK = _ds_rx(_DS_CURR_WEAK)
+_RX_CLASSNUM = re.compile(r"(?<![a-z0-9])(?:class|grade|std|standard)\s*(?:[6-9]|1[0-2]|ix|x|xi|xii)(?:th)?(?![a-z0-9])")
+_RX_INTENT = _ds_rx(_DS_INTENT)
+_RX_GENERIC = _ds_rx(_DS_GENERIC_SUBJECT)
+_RX_DISTRACT = _ds_rx(_DS_DISTRACT, _DS_DISTRACT_PHRASES)
+_RX_HARD = _ds_rx(_DS_HARD)
+_RX_MATH = re.compile(r"(\d\s*[a-z]\s*[\^²]|[a-z]\s*[\^²]\s*\d|\d+\s*[a-z]\s*[+\-*/=]\s*\d|[a-z]\s*=\s*[\d.]+|[=∫∑√π∆Δ]|\bx\s*\^\s*\d|\bdy\s*/\s*dx|\bd/dx\b|\bsin\s*\(|\bcos\s*\(|\btan\s*\(|\blog\s*\(|\d\s*[+\-*/^]\s*\d)")
+_RX_DEVANAGARI = re.compile("[ऀ-ॿ]")
+_DS_HINDI = ("भौतिक", "रसायन", "गणित", "जीव", "विज्ञान", "समीकरण", "सूत्र", "अध्याय", "कक्षा", "प्रश्न", "व्याख्या")
+
+
+class StudyGuard:
+    """Decides what is study material. A heuristic with a safe fallback: unclear = not allowed."""
+
+    def __init__(self, domains=None, channels=None):
+        self.domains = [d.strip().lower().lstrip(".") for d in (domains or DS_DEFAULT_DOMAINS) if d and d.strip()]
+        self.channels = [c.strip().lower() for c in (channels or DS_DEFAULT_CHANNELS) if c and c.strip()]
+
+    # ---- scoring
+    @staticmethod
+    def norm(text):
+        t = (text or "").lower().replace("’", "'")
+        t = re.sub(r"https?://\S+|www\.\S+", " ", t)
+        return re.sub(r"\s+", " ", t).strip()
+
+    def score(self, text):
+        """-> (academic, distraction, hard).  Academic = subject terms (2 each) + syllabus words (2) + a maths
+        expression (2) + school-subject names (1.5); intent words ('explain', 'solve'...) only add 0.5 and only
+        when something academic is already there."""
+        t = self.norm(text)
+        hard = bool(_RX_HARD.search(t))
+        subj = {m.group(0) for m in _RX_SUBJECT.finditer(t)}
+        a = 2.0 * min(len(subj), 4)
+        if _RX_CLASSNUM.search(t) or _RX_CURR.search(t):
+            a += 2.0
+        a += min(len({m.group(0) for m in _RX_CURR_WEAK.finditer(t)}), 2)
+        if _RX_MATH.search(text or ""):
+            a += 2.0
+        if any(h in (text or "") for h in _DS_HINDI):
+            a += 2.0
+        gen = {m.group(0) for m in _RX_GENERIC.finditer(t)}
+        if gen:
+            a += 1.5
+        if a >= 1.5:
+            a += 0.5 * min(len({m.group(0) for m in _RX_INTENT.finditer(t)}), 2)
+        d = len({m.group(0) for m in _RX_DISTRACT.finditer(t)})
+        return a, d, hard
+
+    def verdict(self, text, need=2.0):
+        a, d, hard = self.score(text)
+        if hard:
+            return False
+        return a >= need and d * 3 <= a
+
+    # ---- queries
+    def check_query(self, q):
+        """-> (allowed, cleaned query)"""
+        q = (q or "").strip()
+        if not q or len(q) > 220:
+            return False, ""
+        q = re.sub(r"\b(?:site|inurl|intitle|filetype|related|cache|link):\S*", " ", q, flags=re.I)
+        q = re.sub(r"\s+", " ", q).strip()
+        low = q.lower()
+        if not q or "://" in low or "www." in low or re.search(
+                r"\b[a-z0-9-]+\.(?:com|net|org|in|io|tv|me|co|xyz|app|edu|gov)\b", low):
+            return False, ""                 # no addresses: this is a search box, not an address bar
+        return self.verdict(q), q
+
+    # ---- addresses and results
+    def domain_ok(self, host):
+        host = (host or "").lower().rstrip(".")
+        return any(host == d or host.endswith("." + d) for d in self.domains)
+
+    def is_general(self, host):
+        host = (host or "").lower()
+        return any(host == d or host.endswith("." + d) for d in DS_GENERAL)
+
+    def image_host_ok(self, host):
+        host = (host or "").lower()
+        return self.domain_ok(host) or any(host == d or host.endswith("." + d) for d in DS_IMAGE_HOSTS)
+
+    def url_ok(self, url):
+        try:
+            p = urllib.parse.urlparse(url)
+        except Exception:
+            return False
+        if p.scheme not in ("https", "http") or not p.hostname or p.username or p.password:
+            return False
+        if p.port not in (None, 80, 443):
+            return False
+        if re.fullmatch(r"[\d.]+|\[.*\]", p.hostname):
+            return False                     # raw addresses (also blocks local / private addresses)
+        return self.domain_ok(p.hostname)
+
+    def result_ok(self, url, title, snippet=""):
+        if not self.url_ok(url):
+            return False
+        host = urllib.parse.urlparse(url).hostname
+        text = f"{title} {snippet}"
+        if self.is_general(host):
+            return self.verdict(text)
+        a, d, hard = self.score(text)
+        return (not hard) and (d == 0 or d * 3 <= a)
+
+    def channel_trusted(self, name):
+        n = (name or "").lower()
+        return any(c in n for c in self.channels)
+
+    def video_ok(self, title, channel, desc="", seconds=None):
+        if seconds is not None and seconds < 90:
+            return False                     # Shorts and clips
+        if re.search(r"#shorts?\b", f"{title} {desc}", re.I):
+            return False
+        a, d, hard = self.score(f"{title} {channel} {desc}")
+        if hard:
+            return False
+        ta, td, th = self.score(title)
+        if self.channel_trusted(channel):
+            return d == 0 and a >= 1.5
+        return ta >= 2 and d * 3 <= a
+
+
+class DsBlocked(Exception):
+    pass
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+DS_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+         "Chrome/124.0 Safari/537.36")
+
+
+def ds_fetch(url, validate, max_bytes=5_000_000, accept="text/html,application/xhtml+xml,*/*;q=0.8", headers=None,
+             timeout=15, opener=None):
+    """GET with every redirect checked by validate(url) first. -> (final_url, content_type, charset, bytes)"""
+    opener = opener or urllib.request.build_opener(_NoRedirect)
+    for _ in range(6):
+        if not validate(url):
+            raise DsBlocked(url)
+        h = {"User-Agent": DS_UA, "Accept": accept, "Accept-Language": "en-IN,en;q=0.9"}
+        h.update(headers or {})
+        try:
+            r = opener.open(urllib.request.Request(url, headers=h), timeout=timeout)
+        except urllib.error.HTTPError as e:
+            loc = e.headers.get("Location") if e.headers else None
+            if e.code in (301, 302, 303, 307, 308) and loc:
+                url = urllib.parse.urljoin(url, loc)
+                continue
+            raise
+        with r:
+            data = r.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise DsBlocked("too large")
+            return r.geturl(), r.headers.get_content_type(), r.headers.get_content_charset() or "utf-8", data
+    raise DsBlocked("too many redirects")
+
+
+_DS_SKIP_TAGS = {"script", "style", "noscript", "iframe", "object", "embed", "form", "button", "input", "select",
+                 "textarea", "video", "audio", "canvas", "template", "nav", "footer", "aside", "svg", "math",
+                 "head", "title", "link", "meta", "dialog", "map", "frameset", "frame"}
+_DS_SKIP_CLASS = re.compile(r"navbox|vector-|mw-editsection|mw-footer|printfooter|catlinks|sistersitebox|"
+                            r"mw-jump|noprint|metadata|hatnote|ambox|reflist-hidden|sidebar|cookie|advert|ads?-", re.I)
+_DS_KEEP = {"p", "br", "hr", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "dl", "dt", "dd", "table", "thead",
+            "tbody", "tfoot", "tr", "td", "th", "caption", "b", "strong", "i", "em", "u", "sub", "sup", "code", "pre",
+            "blockquote", "span", "div", "section", "article", "main", "figure", "figcaption", "small", "mark", "a",
+            "img", "abbr", "cite", "q", "center", "font", "details", "summary"}
+_DS_VOID = {"br", "hr", "img", "meta", "link", "input", "area", "base", "col", "embed", "source", "track", "wbr"}
+
+
+class DsSanitizer(HTMLParser):
+    """Turns a web page into plain readable HTML: no scripts, no forms, no frames, no styles from the site.
+    Links and images are rewritten to go through this program (and only if the address is allowed)."""
+
+    def __init__(self, base, link, img, guard):
+        super().__init__(convert_charrefs=True)
+        self.base, self.link, self.img, self.guard = base, link, img, guard
+        self.out, self.title, self.text = [], "", []
+        self.skip = None
+        self.depth = 0
+        self.in_title = False
+        self.open_a = []
+        self.in_h1 = False
+
+    def _skip_class(self, attrs):
+        d = dict(attrs)
+        return bool(_DS_SKIP_CLASS.search((d.get("class") or "") + " " + (d.get("id") or "")))
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        if tag == "title":
+            self.in_title = True
+            return
+        if self.skip:
+            if tag == self.skip and tag not in _DS_VOID:
+                self.depth += 1
+            return
+        if tag in _DS_SKIP_TAGS or (tag not in _DS_VOID and self._skip_class(attrs)):
+            if tag not in _DS_VOID:
+                self.skip, self.depth = tag, 1
+            return
+        if tag not in _DS_KEEP:
+            return
+        d = dict(attrs)
+        if tag == "a":
+            href = (d.get("href") or "").strip()
+            new = None
+            if href.startswith("#") and len(href) > 1:
+                new = href
+            elif href and not href.lower().startswith(("javascript:", "data:", "mailto:", "tel:")):
+                full = urllib.parse.urljoin(self.base, href)
+                if self.guard.url_ok(full):
+                    new = self.link(full)
+            self.open_a.append(bool(new))
+            if new:
+                self.out.append(f'<a href="{html.escape(new, quote=True)}">')
+            return
+        if tag == "img":
+            src = d.get("src") or d.get("data-src") or ""
+            full = urllib.parse.urljoin(self.base, src) if src else ""
+            try:
+                host = urllib.parse.urlparse(full).hostname
+            except Exception:
+                host = None
+            if full.startswith("http") and host and self.guard.image_host_ok(host):
+                alt = html.escape(d.get("alt") or "", quote=True)
+                self.out.append(f'<img src="{html.escape(self.img(full), quote=True)}" alt="{alt}" loading="lazy">')
+            return
+        if tag in ("td", "th"):
+            extra = "".join(f' {k}="{html.escape(str(d[k]), quote=True)}"' for k in ("colspan", "rowspan")
+                            if str(d.get(k, "")).isdigit())
+            self.out.append(f"<{tag}{extra}>")
+            return
+        if tag == "h1":
+            self.in_h1 = True
+        self.out.append(f"<{tag}>")
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag == "title":
+            self.in_title = False
+            return
+        if self.skip:
+            if tag == self.skip:
+                self.depth -= 1
+                if self.depth <= 0:
+                    self.skip = None
+            return
+        if tag not in _DS_KEEP or tag in _DS_VOID:
+            return
+        if tag == "a":
+            if self.open_a and self.open_a.pop():
+                self.out.append("</a>")
+            return
+        if tag == "h1":
+            self.in_h1 = False
+        self.out.append(f"</{tag}>")
+
+    def handle_data(self, data):
+        if self.in_title and not self.title:
+            self.title = data.strip()
+            return
+        if self.skip:
+            return
+        self.out.append(html.escape(data))
+        if len(" ".join(self.text)) < 1500:
+            self.text.append(data.strip())
+
+    def result(self):
+        body = "".join(self.out)
+        return self.title, " ".join(t for t in self.text if t)[:1500], body
+
+
+DS_PAGE_CSS = ("body{font:16px/1.65 'Segoe UI',Arial,sans-serif;color:#1b1f24;background:#fff;max-width:920px;margin:0 auto;"
+               "padding:18px 22px 60px}img{max-width:100%;height:auto}table{border-collapse:collapse;display:block;overflow-x:auto}"
+               "td,th{border:1px solid #ccd;padding:4px 8px}a{color:#1a5fd0}pre,code{background:#f1f3f5;padding:2px 4px;"
+               "overflow-x:auto}h1,h2,h3{line-height:1.25}.dsbar{background:#eef3fb;border:1px solid #c9d7ef;border-radius:8px;"
+               "padding:8px 12px;margin-bottom:16px;font-size:13px;color:#33415c}")
+
+
+def ds_page_html(title, body, src_url):
+    host = html.escape(urllib.parse.urlparse(src_url).hostname or "")
+    return ("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
+            f"<style>{DS_PAGE_CSS}</style><div class=dsbar>Study view of <b>{host}</b> &middot; text and pictures only "
+            "(scripts, ads and forms are removed)</div>"
+            f"<h1>{html.escape(title or host)}</h1>{body}")
+
+
+def ds_find_json(text, marker):
+    """Returns the {...} json object that follows `marker =` in a page's source (balanced braces, string aware)."""
+    i = text.find(marker)
+    if i < 0:
+        return None
+    i = text.find("{", i)
+    if i < 0:
+        return None
+    depth, instr, esc = 0, False, False
+    for j in range(i, len(text)):
+        c = text[j]
+        if instr:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                instr = False
+            continue
+        if c == '"':
+            instr = True
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                try:
+                    return json.loads(text[i:j + 1])
+                except Exception:
+                    return None
+    return None
+
+
+def _ds_walk(o, key, out):
+    if isinstance(o, dict):
+        for k, v in o.items():
+            if k == key and isinstance(v, dict):
+                out.append(v)
+            else:
+                _ds_walk(v, key, out)
+    elif isinstance(o, list):
+        for v in o:
+            _ds_walk(v, key, out)
+
+
+def _ds_runs(o):
+    if not isinstance(o, dict):
+        return ""
+    if "simpleText" in o:
+        return str(o["simpleText"])
+    return "".join(str(r.get("text", "")) for r in o.get("runs", []) if isinstance(r, dict))
+
+
+def _ds_secs(s):
+    try:
+        parts = [int(x) for x in str(s).split(":")]
+    except Exception:
+        return None
+    n = 0
+    for p in parts:
+        n = n * 60 + p
+    return n
+
+
+class _DdgParser(HTMLParser):
+    """DuckDuckGo html results: links are a.result__a, snippets a.result__snippet."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.items, self.cur, self.mode = [], None, None
+
+    def handle_starttag(self, tag, attrs):
+        d = dict(attrs)
+        cls = d.get("class") or ""
+        if tag == "a" and "result__a" in cls:
+            href = d.get("href") or ""
+            if href.startswith("//"):
+                href = "https:" + href
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+            real = q.get("uddg", [href])[0]
+            self.cur = {"url": real, "title": "", "snippet": ""}
+            self.items.append(self.cur)
+            self.mode = "title"
+        elif tag == "a" and "result__snippet" in cls and self.cur is not None:
+            self.mode = "snippet"
+
+    def handle_endtag(self, tag):
+        if tag == "a":
+            self.mode = None
+
+    def handle_data(self, data):
+        if self.cur is not None and self.mode:
+            self.cur[self.mode] += data
+
+
+class _BingParser(HTMLParser):
+    """Bing results: li.b_algo > h2 > a (link) and the first <p> (snippet). Links may be bing.com/ck/a redirects."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.items, self.cur, self.mode, self.in_h2, self.li = [], None, None, False, 0
+
+    def handle_starttag(self, tag, attrs):
+        d = dict(attrs)
+        if tag == "li" and "b_algo" in (d.get("class") or ""):
+            self.cur = {"url": "", "title": "", "snippet": ""}
+            self.items.append(self.cur)
+            self.li = 1
+        elif self.cur is not None:
+            if tag == "h2":
+                self.in_h2 = True
+            elif tag == "a" and self.in_h2 and not self.cur["url"]:
+                self.cur["url"] = self._real(d.get("href") or "")
+                self.mode = "title"
+            elif tag == "p" and not self.cur["snippet"]:
+                self.mode = "snippet"
+
+    @staticmethod
+    def _real(href):
+        try:
+            p = urllib.parse.urlparse(href)
+            if p.hostname and p.hostname.endswith("bing.com") and p.path.startswith("/ck/"):
+                u = urllib.parse.parse_qs(p.query).get("u", [""])[0]
+                if u.startswith("a1"):
+                    u = u[2:]
+                    u += "=" * (-len(u) % 4)
+                    return base64.urlsafe_b64decode(u).decode("utf-8", "ignore")
+        except Exception:
+            pass
+        return href
+
+    def handle_endtag(self, tag):
+        if tag == "h2":
+            self.in_h2 = False
+        if tag in ("a", "p"):
+            self.mode = None
+
+    def handle_data(self, data):
+        if self.cur is not None and self.mode:
+            self.cur[self.mode] += data
+
+
+class DoubtWeb:
+    """The study-only browser engine. All network access of Doubt Solving happens here."""
+
+    SEARCH_HOSTS = ("html.duckduckgo.com", "duckduckgo.com", "www.bing.com", "en.wikipedia.org", "www.youtube.com")
+
+    def __init__(self, guard, fetch=None):
+        self.guard = guard
+        self.fetch = fetch or ds_fetch
+        self.videos = collections.OrderedDict()      # approved video id -> {"title","channel"}
+        self.pages_seen = 0
+
+    # ---- helpers
+    def _search_url_ok(self, url):
+        p = urllib.parse.urlparse(url)
+        return p.scheme == "https" and (p.hostname or "") in self.SEARCH_HOSTS
+
+    def _get_text(self, url, headers=None):
+        _, ctype, cs, data = self.fetch(url, self._search_url_ok, max_bytes=2_500_000, headers=headers)
+        return data.decode(cs or "utf-8", "replace")
+
+    # ---- web search
+    def _wiki(self, q):
+        url = ("https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&utf8=1&srlimit=8&srsearch="
+               + urllib.parse.quote(q))
+        j = json.loads(self._get_text(url, {"Accept": "application/json"}))
+        out = []
+        for it in (j.get("query", {}).get("search", []) or []):
+            t = it.get("title", "")
+            out.append({"url": "https://en.wikipedia.org/wiki/" + urllib.parse.quote(t.replace(" ", "_")),
+                        "title": t, "snippet": re.sub(r"<[^>]+>", "", it.get("snippet", ""))})
+        return out
+
+    def _ddg(self, q):
+        p = _DdgParser()
+        p.feed(self._get_text("https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(q)))
+        return [i for i in p.items if i["url"]]
+
+    def _bing(self, q):
+        p = _BingParser()
+        p.feed(self._get_text("https://www.bing.com/search?q=" + urllib.parse.quote(q) + "&setlang=en-IN"))
+        return [i for i in p.items if i["url"]]
+
+    def search_web(self, q):
+        ok, q = self.guard.check_query(q)
+        if not ok:
+            return {"blocked": True, "msg": DS_MSG}
+        sites = "(site:ncert.nic.in OR site:wikipedia.org OR site:khanacademy.org OR site:byjus.com OR site:vedantu.com)"
+        jobs = [lambda: self._wiki(q), lambda: self._ddg(q), lambda: self._ddg(f"{q} {sites}"),
+                lambda: self._bing(q)]
+        raw, errs = [], 0
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            futs = [ex.submit(j) for j in jobs]
+            for f in futs:
+                try:
+                    raw.extend(f.result(timeout=30))
+                except Exception:
+                    errs += 1
+        seen, res = set(), []
+        for it in raw:
+            u = it["url"].split("#")[0]
+            title = re.sub(r"\s+", " ", it["title"]).strip()
+            snip = re.sub(r"\s+", " ", it["snippet"]).strip()
+            if u in seen or not title or not self.guard.result_ok(u, title, snip):
+                continue
+            seen.add(u)
+            a, d, _ = self.guard.score(f"{title} {snip}")
+            res.append({"url": u, "title": title, "snippet": snip[:260], "host": urllib.parse.urlparse(u).hostname, "_s": a})
+        res.sort(key=lambda r: -r["_s"])
+        for r in res:
+            r.pop("_s", None)
+        out = {"blocked": False, "results": res[:12], "query": q}
+        if not res:
+            out["note"] = ("No study material found for this search." if errs < len(jobs)
+                           else "Search is not reachable right now. Check the internet connection.")
+        return out
+
+    # ---- videos
+    def search_videos(self, q):
+        ok, q = self.guard.check_query(q)
+        if not ok:
+            return {"blocked": True, "msg": DS_MSG}
+        url = "https://www.youtube.com/results?sp=EgIQAQ%253D%253D&search_query=" + urllib.parse.quote(q)
+        try:
+            text = self._get_text(url, {"Cookie": "CONSENT=PENDING+987; SOCS=CAI"})
+        except Exception:
+            return {"blocked": False, "videos": [], "query": q, "note": "Video search is not reachable right now."}
+        data = ds_find_json(text, "ytInitialData")
+        found = []
+        _ds_walk(data, "videoRenderer", found)
+        vids = []
+        for v in found:
+            vid = str(v.get("videoId", ""))
+            if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
+                continue
+            title = _ds_runs(v.get("title"))
+            chan = _ds_runs(v.get("ownerText") or v.get("longBylineText"))
+            desc = _ds_runs(v.get("descriptionSnippet")) if v.get("descriptionSnippet") else ""
+            if not v.get("lengthText"):
+                continue                                     # live streams / premieres
+            secs = _ds_secs(_ds_runs(v.get("lengthText")))
+            if not self.guard.video_ok(title, chan, desc, secs):
+                continue
+            vids.append({"id": vid, "title": title, "channel": chan, "length": _ds_runs(v.get("lengthText")),
+                         "views": _ds_runs(v.get("viewCountText")), "trusted": self.guard.channel_trusted(chan)})
+        vids.sort(key=lambda x: not x["trusted"])
+        vids = vids[:12]
+        for v in vids:
+            self.videos[v["id"]] = {"title": v["title"], "channel": v["channel"]}
+            self.videos.move_to_end(v["id"])
+        while len(self.videos) > 400:
+            self.videos.popitem(last=False)
+        out = {"blocked": False, "videos": vids, "query": q}
+        if not vids:
+            out["note"] = "No study videos found for this search."
+        return out
+
+    def video_ok(self, vid):
+        return vid in self.videos
+
+    # ---- pages and pictures
+    def page(self, url, link, img):
+        """-> ("html", html) | ("pdf", (bytes, filename)) | ("blocked", message)"""
+        if not self.guard.url_ok(url):
+            return "blocked", DS_MSG
+        try:
+            final, ctype, cs, data = self.fetch(url, self.guard.url_ok, max_bytes=60_000_000)
+        except DsBlocked:
+            return "blocked", DS_MSG
+        except Exception as e:
+            return "error", f"Could not open this page ({type(e).__name__})."
+        host = urllib.parse.urlparse(final).hostname
+        if ctype == "application/pdf" or final.lower().split("?")[0].endswith(".pdf"):
+            return "pdf", (data, os.path.basename(urllib.parse.urlparse(final).path) or "document.pdf")
+        if ctype not in ("text/html", "application/xhtml+xml"):
+            return "blocked", DS_MSG
+        sp = DsSanitizer(final, link, img, self.guard)
+        sp.feed(data.decode(cs or "utf-8", "replace"))
+        title, text, body = sp.result()
+        if self.guard.is_general(host) and not self.guard.verdict(f"{title} {text[:600]}"):
+            return "blocked", DS_MSG
+        return "html", ds_page_html(title, body, final)
+
+    def image(self, url):
+        p = urllib.parse.urlparse(url)
+        if p.scheme not in ("https", "http") or not p.hostname or not self.guard.image_host_ok(p.hostname):
+            raise DsBlocked(url)
+        if p.hostname == "i.ytimg.com" and not re.match(r"^/vi(_webp)?/([A-Za-z0-9_-]{11})/", p.path):
+            raise DsBlocked(url)
+        if p.hostname == "i.ytimg.com":
+            m = re.match(r"^/vi(?:_webp)?/([A-Za-z0-9_-]{11})/", p.path)
+            if not self.video_ok(m.group(1)):
+                raise DsBlocked(url)
+        ok = lambda u: (urllib.parse.urlparse(u).scheme in ("https", "http")
+                        and self.guard.image_host_ok(urllib.parse.urlparse(u).hostname or ""))
+        _, ctype, _, data = self.fetch(url, ok, max_bytes=4_000_000, accept="image/*")
+        if not ctype.startswith("image/"):
+            raise DsBlocked("not an image")
+        return ctype, data
+
+
+
+
+DS_HTML = r"""<!doctype html><html><head><meta charset="utf-8"><title>Doubt Solving</title>
+<style>
+*{box-sizing:border-box}html,body{height:100%;margin:0}
+body{background:#0e1117;color:#e6edf3;font:14px 'Segoe UI',Arial,sans-serif;display:flex;flex-direction:column}
+#top{display:flex;gap:10px;align-items:center;padding:10px 14px;background:#161b22;border-bottom:1px solid #30363d}
+#top b{font-size:15px;letter-spacing:.5px;color:#d29922}#top .tag{font-size:11px;color:#8b949e;border:1px solid #30363d;border-radius:999px;padding:2px 8px}
+#q{flex:1;background:#0d1117;border:1px solid #30363d;color:#e6edf3;border-radius:8px;padding:9px 12px;font-size:14px;outline:none}
+#q:focus{border-color:#4f8cff}button{background:#21262d;color:#e6edf3;border:1px solid #30363d;border-radius:8px;padding:8px 14px;cursor:pointer;font-size:13px}
+button:hover{background:#30363d}button.go{background:#4f8cff;border-color:#4f8cff;color:#fff}button.exit{background:#da3633;border-color:#da3633;color:#fff}
+#tabs{display:flex;gap:6px;padding:8px 14px 0}#tabs button{border-radius:8px 8px 0 0}#tabs button.on{background:#4f8cff;border-color:#4f8cff;color:#fff}
+#msg{display:none;margin:10px 14px 0;padding:10px 14px;border-radius:8px;background:#3d1f1f;border:1px solid #da3633;color:#ffb4ae}
+#body{flex:1;display:flex;min-height:0;gap:0;margin-top:8px}
+#list{width:390px;min-width:300px;overflow:auto;border-right:1px solid #30363d;padding:8px 10px}
+#view{flex:1;position:relative;min-width:0;background:#0b0d14}
+iframe{border:0;width:100%;height:100%;display:none;background:#fff}
+#player{display:none;width:100%;height:100%;position:relative;background:#000}#player iframe{display:block;background:#000}
+#cover{display:none;position:absolute;inset:0;background:#0b0d14;color:#c9d1d9;align-items:center;justify-content:center;flex-direction:column;gap:10px;text-align:center;padding:20px}
+.it{padding:10px;border:1px solid #30363d;border-radius:10px;margin-bottom:8px;cursor:pointer;background:#161b22}.it:hover{border-color:#4f8cff}
+.it .t{font-weight:600;margin-bottom:3px}.it .s{font-size:12px;color:#8b949e}.it .h{font-size:11px;color:#58a6ff;margin-top:4px}
+.vi{display:flex;gap:10px}.vi img{width:128px;height:72px;object-fit:cover;border-radius:6px;background:#0d1117;flex:none}
+.empty{color:#8b949e;padding:18px 8px;line-height:1.7}.empty code{background:#161b22;padding:1px 6px;border-radius:5px}
+.note{padding:10px;color:#8b949e}#foot{font-size:11px;color:#6e7681;padding:6px 14px;border-top:1px solid #30363d}
+.trust{color:#3fb950;font-size:11px}
+</style></head><body>
+<div id="top"><b>DOUBT SOLVING</b><span class="tag">study-only</span>
+ <input id="q" placeholder="Ask an academic question, e.g. Explain electromagnetic induction" autocomplete="off">
+ <button class="go" id="go">Search</button><button class="exit" id="exit">Exit Doubt Solving</button></div>
+<div id="tabs"><button id="tw" class="on">Study pages</button><button id="tv">Videos</button></div>
+<div id="msg"></div>
+<div id="body"><div id="list"></div>
+ <div id="view"><iframe id="pf" sandbox="" referrerpolicy="no-referrer"></iframe>
+  <div id="player"><div id="cover"><div style="font-size:16px">Video finished</div><div>Search another doubt, or pick a video from the list.</div></div></div></div></div>
+<div id="foot">Only school/college study material is available here. Pages are shown as clean text and pictures; videos come from approved study searches only.</div>
+<script>
+var K=new URLSearchParams(location.search).get('k')||'';
+function $(i){return document.getElementById(i);}
+function api(p,qs){return fetch(p+'?k='+encodeURIComponent(K)+(qs?'&'+qs:'')).then(function(r){return r.json();});}
+function esc(s){var d=document.createElement('div');d.textContent=s==null?'':String(s);return d.innerHTML;}
+var tab='web',lastQ='',cur=null,pf=null,heard=false;
+function setTab(t){tab=t;$('tw').className=t==='web'?'on':'';$('tv').className=t==='vid'?'on':'';if(lastQ)run();else hint();}
+function hint(){$('list').innerHTML='<div class="empty"><b>What you can ask here</b><br>Concepts, derivations, numericals, NCERT lines and chapters, definitions, formulas.<br><br>'
+ +'Try: <code>Explain Newton\'s laws of motion</code><br><code>Difference between mitosis and meiosis</code><br><code>Solve x^2 - 5x + 6 = 0</code><br>'
+ +'<code>NCERT Class 11 Chemistry Chapter 2</code></div>';}
+function showMsg(t){var m=$('msg');m.textContent=t;m.style.display=t?'block':'none';}
+function showFrame(url){stopVideo();$('player').style.display='none';var f=$('pf');f.style.display='block';f.src='/ds/page?k='+encodeURIComponent(K)+'&u='+encodeURIComponent(url);}
+function stopVideo(){if(pf){pf.remove();pf=null;}cur=null;$('cover').style.display='none';}
+function run(){
+ var q=$('q').value.trim();if(!q)return;lastQ=q;showMsg('');$('list').innerHTML='<div class="note">Searching...</div>';
+ api(tab==='web'?'/ds/search':'/ds/yt','q='+encodeURIComponent(q)).then(function(r){
+  if(r.blocked){$('list').innerHTML='';showMsg(r.msg);return;}
+  var h='';
+  if(tab==='web'){(r.results||[]).forEach(function(x,i){h+='<div class="it" data-i="'+i+'"><div class="t">'+esc(x.title)+'</div><div class="s">'+esc(x.snippet)+'</div><div class="h">'+esc(x.host)+'</div></div>';});}
+  else{(r.videos||[]).forEach(function(v,i){h+='<div class="it vi" data-i="'+i+'"><img src="/ds/img?k='+encodeURIComponent(K)+'&u='+encodeURIComponent('https://i.ytimg.com/vi/'+v.id+'/mqdefault.jpg')+'" alt=""><div><div class="t">'+esc(v.title)+'</div><div class="s">'+esc(v.channel)+' &middot; '+esc(v.length)+(v.views?' &middot; '+esc(v.views):'')+'</div>'+(v.trusted?'<div class="trust">trusted study channel</div>':'')+'</div></div>';});}
+  if(!h)h='<div class="note">'+esc(r.note||'Nothing found.')+'</div>';
+  $('list').innerHTML=h;
+  Array.prototype.forEach.call($('list').querySelectorAll('.it'),function(el){el.onclick=function(){var i=+el.dataset.i;if(tab==='web')showFrame(r.results[i].url);else playVideo(r.videos[i]);};});
+ }).catch(function(){$('list').innerHTML='';showMsg('Could not search right now.');});
+}
+function playVideo(v){
+ var f=$('pf');f.style.display='none';f.src='about:blank';$('player').style.display='block';stopVideo();cur=v.id;heard=false;
+ pf=document.createElement('iframe');pf.setAttribute('sandbox','allow-scripts allow-same-origin allow-presentation');
+ pf.setAttribute('allow','autoplay; fullscreen; encrypted-media');pf.allowFullscreen=true;
+ pf.src='https://www.youtube-nocookie.com/embed/'+v.id+'?rel=0&modestbranding=1&iv_load_policy=3&playsinline=1&autoplay=1&enablejsapi=1&origin='+encodeURIComponent(location.origin);
+ pf.onload=function(){listen();};$('player').appendChild(pf);
+}
+function listen(){try{if(pf&&pf.contentWindow)pf.contentWindow.postMessage(JSON.stringify({event:'listening',id:1,channel:'widget'}),'*');}catch(e){}}
+setInterval(function(){if(pf&&!heard)listen();},700);
+window.addEventListener('message',function(ev){
+ if(!pf||ev.source!==pf.contentWindow)return;var d;try{d=JSON.parse(ev.data);}catch(e){return;}
+ heard=true;var info=d.info||{};
+ var vid=info.videoData&&info.videoData.video_id;
+ if(vid&&cur&&vid!==cur){api('/ds/vcheck','v='+encodeURIComponent(vid)).then(function(r){
+   if(r.ok){cur=vid;}else{pf.contentWindow.postMessage(JSON.stringify({event:'command',func:'loadVideoById',args:[cur]}),'*');showMsg('Only videos from your study search can play here.');}});}
+ if(info.playerState===0){$('cover').style.display='flex';}
+ if(info.playerState===1||info.playerState===3){$('cover').style.display='none';}
+});
+$('go').onclick=run;$('q').addEventListener('keydown',function(e){if(e.key==='Enter')run();});
+$('tw').onclick=function(){setTab('web');};$('tv').onclick=function(){setTab('vid');};
+$('exit').onclick=function(){stopVideo();if(parent&&parent.closeDs)parent.closeDs();};
+hint();$('q').focus();
+</script></body></html>"""
+
+
+def parse_ds_lines(text, kind):
+    """Lines typed in the 'allowed sites' editor -> clean list. Domains: bare host names only."""
+    out = []
+    for line in (text or "").splitlines():
+        s = line.strip().lower()
+        if not s:
+            continue
+        if kind == "domains":
+            s = re.sub(r"^[a-z]+://", "", s).split("/")[0].split("?")[0].lstrip(".")
+            if s.startswith("www."):
+                s = s[4:]
+            if not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", s):
+                continue
+        if s not in out:
+            out.append(s)
+    return out
+
+
 class LectureServer:
     """Tiny local server (127.0.0.1 only): serves the study-room page, renders PDF pages,
     saves PDF edits, and receives doubts / commands from the page."""
@@ -2805,6 +3660,8 @@ class LectureServer:
     def __init__(self, app):
         self.app = app
         self.store = PdfStore()
+        self.ds = None                      # Doubt Solving engine (created when the student opens it)
+        self.ds_on = False
         self.token = secrets.token_urlsafe(12)
         srv = self
 
@@ -2817,9 +3674,11 @@ class LectureServer:
                 qs = urllib.parse.parse_qs(q.query)
                 return q.path, qs.get("k", [""])[0] == srv.token, qs
 
-            def _send_bytes(self, code, data, ctype):
+            def _send_bytes(self, code, data, ctype, extra=None):
                 self.send_response(code)
                 self.send_header("Content-Type", ctype)
+                for hk, hv in (extra or {}).items():
+                    self.send_header(hk, hv)
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
@@ -2834,6 +3693,51 @@ class LectureServer:
             def _pdf_path(self, i):
                 return srv.app.pdf_list[int(i)]
 
+            def _ds_page(self, text, code=200):
+                self._send_bytes(code, text.encode("utf-8"), "text/html; charset=utf-8", {
+                    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; "
+                                               "form-action 'none'; base-uri 'none'"})
+
+            def _ds_get(self, path, qs):
+                """Doubt Solving: only in Tapasya and only after the student opened it from the room."""
+                a = srv.app
+                if not (a.lock_enabled() and srv.ds_on and srv.ds is not None):
+                    return self._ds_page(f"<p style='font:15px sans-serif'>{html.escape(DS_MSG)}</p>", 403)
+                tok = urllib.parse.quote(srv.token, safe="")
+                first = lambda k: (qs.get(k, [""])[0] or "")
+                if path == "/ds":
+                    return self._send_bytes(200, DS_HTML.encode("utf-8"), "text/html; charset=utf-8", {
+                        "Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+                                                   "script-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                                                   "connect-src 'self'; frame-src 'self' https://www.youtube-nocookie.com; "
+                                                   "form-action 'none'; base-uri 'none'"})
+                if path == "/ds/search":
+                    return self._json(srv.ds.search_web(first("q")))
+                if path == "/ds/yt":
+                    return self._json(srv.ds.search_videos(first("q")))
+                if path == "/ds/vcheck":
+                    return self._json({"ok": srv.ds.video_ok(first("v"))})
+                if path == "/ds/img":
+                    try:
+                        ctype, data = srv.ds.image(first("u"))
+                    except Exception:
+                        return self._json({}, 404)
+                    return self._send_bytes(200, data, ctype, {"Content-Security-Policy": "default-src 'none'; sandbox"})
+                if path == "/ds/page":
+                    link = lambda u: f"/ds/page?k={tok}&u=" + urllib.parse.quote(u, safe="")
+                    img = lambda u: f"/ds/img?k={tok}&u=" + urllib.parse.quote(u, safe="")
+                    kind, val = srv.ds.page(first("u"), link, img)
+                    if kind == "html":
+                        return self._ds_page(val)
+                    if kind == "pdf":
+                        data, name = val
+                        got = a.save_ds_pdf(data, name)
+                        msg = ("This PDF was opened in your PDF reader. Close Doubt Solving to read it."
+                               if got else "This PDF could not be opened.")
+                        return self._ds_page(f"<p style='font:16px sans-serif;padding:24px'>{html.escape(msg)}</p>")
+                    return self._ds_page(f"<p style='font:16px sans-serif;padding:24px'>{html.escape(val)}</p>")
+                self._json({}, 404)
+
             def do_GET(self):
                 path, ok, qs = self._parse()
                 if not ok:
@@ -2841,6 +3745,8 @@ class LectureServer:
                 try:
                     if path == "/":
                         return self._send_bytes(200, ROOM_HTML.encode("utf-8"), "text/html; charset=utf-8")
+                    if path.startswith("/ds"):
+                        return self._ds_get(path, qs)
                     if path == "/state":
                         return self._json(srv.app.lecture_state())
                     m = re.fullmatch(r"/pdfinfo/(\d+)", path)
@@ -2902,6 +3808,22 @@ class LectureServer:
                         a.q_cmds.put(("speed", body.get("v")))
                     elif path == "/invert":
                         a.q_cmds.put(("invert", bool(body.get("on"))))
+                    elif path == "/ds_open":
+                        if not a.lock_enabled():
+                            return self._json({"ok": False})
+                        cfg = a.data["settings"].get("ds", {})
+                        srv.ds = DoubtWeb(StudyGuard(cfg.get("domains") or None, cfg.get("channels") or None))
+                        srv.ds_on = True
+                        return self._json({"ok": True})
+                    elif path == "/ds_close":
+                        srv.ds_on = False
+                        srv.ds = None
+                    elif path == "/ds_ack":
+                        a.q_cmds.put(("dsack",))
+                    elif path == "/pdf_pick":
+                        return self._json({"index": a.pick_pdf_external()})
+                    elif path == "/pdf_pos":
+                        a.q_cmds.put(("pdfpos", body.get("i"), body.get("page", 0), body.get("zoom", 1)))
                     elif path == "/keys":
                         a.q_cmds.put(("keys", body.get("keys")))
                     elif path == "/layout":
@@ -2973,6 +3895,25 @@ def run_player(url, aux=False, normal=False):
         except Exception:
             pass
         sys.exit(1)
+
+
+def run_pick_pdf(out_path):
+    """Tiny separate process: a file dialog above everything else; the chosen paths go to a json file."""
+    paths = []
+    try:
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        paths = list(filedialog.askopenfilenames(parent=root, title="Choose PDF files to read",
+                                                 filetypes=[("PDF files", "*.pdf")]))
+        root.destroy()
+    except Exception:
+        pass
+    try:
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump(paths, f)
+    except Exception:
+        pass
 
 
 # ----------------------------------------------------------------- in-app updater
@@ -3472,6 +4413,7 @@ class SessionView(tk.Frame):
         self.btn_prayer = Btn(li, "Prayer break", app.pause_session, "warn")
         self.btn_plus = Btn(li, "+10 min", lambda: app.extend_session(10), "secondary")
         self.btn_room = Btn(li, "Open study room", app.reopen_room, "secondary")
+        self.btn_pdf = Btn(li, "Read a PDF from my PC", app.read_pdf_now, "secondary")
         self.btn_end = Btn(li, "End session", app.stop_session, "danger")
 
         # ---- right column
@@ -3685,7 +4627,7 @@ class SessionView(tk.Frame):
             return
         self._btnkey = key
         state, strict = key
-        for b in (self.btn_resume, self.btn_skip, self.btn_prayer, self.btn_plus, self.btn_room, self.btn_end):
+        for b in (self.btn_resume, self.btn_skip, self.btn_prayer, self.btn_plus, self.btn_room, self.btn_pdf, self.btn_end):
             b.pack_forget()
         self.btn_prayer.set_text("Prayer break" if strict else "Pause")
         if state == "break":
@@ -3698,6 +4640,7 @@ class SessionView(tk.Frame):
         elif state in ("free", "free_room"):
             self.btn_prayer.pack(fill="x", pady=(8, 0))
             self.btn_plus.pack(fill="x", pady=(8, 0))
+            self.btn_pdf.pack(fill="x", pady=(8, 0))
             if state == "free_room":
                 self.btn_room.set_text("Restart audio" if self.app.player_helper else "Open study room")
                 self.btn_room.pack(fill="x", pady=(8, 0))
@@ -4018,6 +4961,9 @@ class App:
         self.player_helper = False   # True: the web page runs off-screen only to play YouTube audio
         self.player_kind = None      # None | 'lecture' | 'pdf'
         self.pdf_list = []
+        self.pdf_rev = 0             # grows whenever a PDF is added while the study room is open
+        self.pdf_focus = -1          # index of the PDF the room should show after such a change
+        self.ds_pending = False      # the lock screen asked the room to open Doubt Solving
         self.audio_was_playing = False
         self.lec_vid = None
         self.lec_queue = []          # [{"url", "id", "t0"}] for the running lecture session
@@ -4098,6 +5044,8 @@ class App:
         self.upd_lbl.pack(side="bottom", fill="x", padx=16, pady=(0, 6))
         self.inv_btn = Btn(side, "Invert colors", self.toggle_invert, "secondary", size=9, padx=12, pady=7)
         self.inv_btn.pack(side="bottom", fill="x", padx=14, pady=(0, 8))
+        Btn(side, "Doubt Solving sites", self.edit_ds_sites, "secondary", size=9, padx=12, pady=7).pack(
+            side="bottom", fill="x", padx=14, pady=(0, 8))
         inner = tk.Frame(box, bg=SURFACE, padx=14, pady=12)
         inner.pack(fill="x", padx=1, pady=1)
         tk.Label(inner, text="TODAY", bg=SURFACE, fg=MUTED, font=(FONT, 8, "bold")).pack(anchor="w")
@@ -4385,6 +5333,141 @@ class App:
         save_data(self.data)
         self.refresh_pdf_list()
 
+    def _add_pdfs_runtime(self, paths):
+        """Add PDFs to the running session (any thread). Returns the index of the first one, or -1."""
+        first = -1
+        added = []
+        for p in paths or []:
+            p = os.path.normpath(str(p))
+            if not os.path.isfile(p) or not p.lower().endswith(".pdf"):
+                continue
+            if p not in self.pdf_list:
+                self.pdf_list.append(p)
+                added.append(p)
+            if first < 0:
+                first = self.pdf_list.index(p)
+        if first >= 0:
+            self.pdf_focus = first
+            self.pdf_rev += 1
+            if added:
+                self.q_cmds.put(("pdfadd", added))     # remembered in the list of this mode (main thread saves it)
+        return first
+
+    def pick_pdf_external(self):
+        """Called from the room (server thread): the file dialog runs in its own small process so that it
+        appears above the full-screen room. Returns the index of the first chosen PDF or -1."""
+        out = os.path.join(tempfile.gettempdir(), f"studylock_pick_{secrets.token_hex(4)}.json")
+        cmd = [sys.executable]
+        if not getattr(sys, "frozen", False):
+            cmd.append(os.path.abspath(__file__))
+        cmd += ["--pick-pdf", out]
+        try:
+            subprocess.run(cmd, timeout=1800, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            with open(out, "r", encoding="utf-8") as f:
+                paths = json.load(f)
+        except Exception:
+            paths = []
+        try:
+            os.remove(out)
+        except Exception:
+            pass
+        return self._add_pdfs_runtime(paths) if isinstance(paths, list) else -1
+
+    def read_pdf_now(self):
+        """Choose a PDF from the PC and read it in the study room - works in Tapasya (also while locked)
+        and in Sangharsh, during a session."""
+        if self.phase == "idle":
+            messagebox.showinfo(APP_NAME, "Start a session first. PDFs you add with 'Add PDF' open in the reader.")
+            return
+        parent = self.lock if self.lock else self.root
+        paths = filedialog.askopenfilenames(parent=parent, title="Choose PDF files to read",
+                                            filetypes=[("PDF files", "*.pdf")])
+        if not paths:
+            return
+        if self._add_pdfs_runtime(paths) < 0:
+            return
+        alive = self.player is not None and self.player.poll() is None and not self.player_helper
+        if alive:
+            return                                   # the open room notices the new PDF by itself
+        self.player_kind = "room"
+        self.player_helper = False
+        self.player_closed = False
+        self.player_fail = 0
+        self._kill_player()
+        self.launch_player()
+
+    def save_ds_pdf(self, data, name):
+        """A PDF found through Doubt Solving (e.g. an NCERT chapter) is opened in the normal PDF reader."""
+        try:
+            folder = os.path.join(os.path.expanduser("~"), ".study_lock_doubt_pdfs")
+            os.makedirs(folder, exist_ok=True)
+            safe = re.sub(r"[^A-Za-z0-9._-]", "_", name).lstrip(".")[:80] or "document.pdf"
+            if not safe.lower().endswith(".pdf"):
+                safe += ".pdf"
+            p = os.path.join(folder, safe)
+            with open(p, "wb") as f:
+                f.write(data)
+            return self._add_pdfs_runtime([p]) >= 0
+        except Exception:
+            return False
+
+    def _ensure_room(self):
+        alive = self.player is not None and self.player.poll() is None and not self.player_helper
+        if alive:
+            return
+        self.player_kind = "room"
+        self.player_helper = False
+        self.player_closed = False
+        self.player_fail = 0
+        self._kill_player()
+        self.launch_player()
+
+    def open_doubt_solving(self):
+        """Tapasya only: the DOUBT SOLVING button of the lock screen. Opens the room with the study-only browser."""
+        if self.phase == "idle" or not self.lock_enabled():
+            return
+        self.ds_pending = True
+        self._ensure_room()
+
+    def edit_ds_sites(self):
+        """Main window: the allow-lists of Doubt Solving. Only between sessions, so it cannot be loosened while locked."""
+        if self.phase != "idle":
+            messagebox.showinfo(APP_NAME, "Change the Doubt Solving sites between sessions, not during one.")
+            return
+        cfg = self.data["settings"].setdefault("ds", {"domains": [], "channels": []})
+        w = tk.Toplevel(self.root)
+        w.title("Doubt Solving - allowed sites")
+        w.configure(bg=BG)
+        tk.Label(w, text="Websites allowed in Doubt Solving (one per line)", bg=BG, fg=TEXT, font=(FONT, 11, "bold")).pack(
+            anchor="w", padx=16, pady=(14, 4))
+        t1 = tk.Text(w, width=52, height=12, bg=SURFACE2, fg=TEXT, insertbackground=TEXT, relief="flat", font=(FONT, 10))
+        t1.pack(padx=16)
+        t1.insert("1.0", "\n".join(cfg.get("domains") or DS_DEFAULT_DOMAINS))
+        tk.Label(w, text="Trusted YouTube channels (part of the name, one per line)", bg=BG, fg=TEXT,
+                 font=(FONT, 11, "bold")).pack(anchor="w", padx=16, pady=(12, 4))
+        t2 = tk.Text(w, width=52, height=7, bg=SURFACE2, fg=TEXT, insertbackground=TEXT, relief="flat", font=(FONT, 10))
+        t2.pack(padx=16)
+        t2.insert("1.0", "\n".join(cfg.get("channels") or DS_DEFAULT_CHANNELS))
+        tk.Label(w, text="Only add study sites. Anything you add here can be opened while the screen is locked.",
+                 bg=BG, fg=MUTED, font=(FONT, 9)).pack(anchor="w", padx=16, pady=(8, 0))
+
+        def save(reset=False):
+            if reset:
+                cfg["domains"], cfg["channels"] = [], []
+            else:
+                d = parse_ds_lines(t1.get("1.0", "end"), "domains")
+                c = parse_ds_lines(t2.get("1.0", "end"), "channels")
+                cfg["domains"] = [] if sorted(d) == sorted(DS_DEFAULT_DOMAINS) else d
+                cfg["channels"] = [] if sorted(c) == sorted(DS_DEFAULT_CHANNELS) else c
+            save_data(self.data)
+            w.destroy()
+
+        row = tk.Frame(w, bg=BG)
+        row.pack(fill="x", padx=16, pady=14)
+        Btn(row, "Save", lambda: save(False), "primary").pack(side="left")
+        Btn(row, "Restore the default list", lambda: save(True), "secondary").pack(side="left", padx=(8, 0))
+        Btn(row, "Cancel", w.destroy, "secondary").pack(side="right")
+
     def remove_pdf(self, mode, listbox):
         sel = listbox.curselection()
         if not sel:
@@ -4528,6 +5611,27 @@ class App:
                     self.on_volume(c[2])
             elif isinstance(c, tuple) and c[0] == "invert":
                 self.set_invert(c[1])
+            elif isinstance(c, tuple) and c[0] == "dsack":
+                self.ds_pending = False
+            elif isinstance(c, tuple) and c[0] == "pdfadd":
+                lst = self.data["settings"][self.mode]["pdfs"]
+                for p in c[1]:
+                    if p not in lst:
+                        lst.append(p)
+                save_data(self.data)
+                self.refresh_pdf_list()
+            elif isinstance(c, tuple) and c[0] == "pdfpos":
+                try:
+                    i, page, zoom = int(c[1]), int(c[2]), float(c[3])
+                    pos = self.data["settings"].setdefault("pdf_pos", {})
+                    p = self.pdf_list[i]
+                    pos.pop(p, None)
+                    pos[p] = {"page": max(0, page), "zoom": max(0.4, min(4.0, zoom))}
+                    while len(pos) > 300:
+                        pos.pop(next(iter(pos)))
+                    save_data(self.data)
+                except Exception:
+                    pass
             elif isinstance(c, tuple) and c[0] == "yterr":
                 self.yt_audio.err = (f"YouTube could not play this video (error {c[1]}). "
                                      "The owner may have blocked embedding - try another link.")
@@ -4884,6 +5988,8 @@ class App:
                 "doubts": len(self.data["doubts"]),
                 "doubt_list": [d["t"] for d in self.data["doubts"][-8:]],
                 "pdfs": [os.path.basename(p) for p in self.pdf_list],
+                "pdf_rev": self.pdf_rev, "pdf_focus": self.pdf_focus, "ds_pending": self.ds_pending,
+                "pdfpos": [self.data["settings"].get("pdf_pos", {}).get(p) or {} for p in self.pdf_list],
                 "pdf": self.server.store.status() if self.server is not None else {},
                 "audio": {"loaded": bool(a.loaded and self.mode == "self"), "playing": bool(a.playing),
                           "volume": int(a.volume)},
@@ -5043,6 +6149,8 @@ class App:
             Btn(bottom, "Retry player", self.retry_player, "secondary").pack(side="left", padx=(0, 12))
         self._prayer_btn(bottom).pack(side="left")
         Btn(bottom, "Calculator", self.toggle_lock_calc, "secondary").pack(side="left", padx=(12, 0))
+        Btn(bottom, "Read PDF", self.read_pdf_now, "secondary").pack(side="left", padx=(12, 0))
+        Btn(bottom, "DOUBT SOLVING", self.open_doubt_solving, "warn").pack(side="left", padx=(12, 0))
         self.l_inv = Btn(bottom, "Normal colors" if THEME == "light" else "Invert colors", self.toggle_invert,
                          "secondary")
         self.l_inv.pack(side="left", padx=(12, 0))
@@ -5148,6 +6256,9 @@ def main():
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except Exception:
             pass
+    if "--pick-pdf" in sys.argv:
+        run_pick_pdf(sys.argv[sys.argv.index("--pick-pdf") + 1])
+        return
     if "--player" in sys.argv:
         run_player(sys.argv[sys.argv.index("--player") + 1], aux="--aux" in sys.argv, normal="--normal" in sys.argv)
         return

@@ -47,6 +47,8 @@ IS_WIN = sys.platform.startswith("win")
 APP_NAME = "StudyLock"
 DATA_FILE = os.path.join(os.path.expanduser("~"), ".study_lock_data.json")
 PLAYER_LOG = os.path.join(os.path.expanduser("~"), ".study_lock_player.log")
+AI_STORE = os.path.join(os.path.expanduser("~"), ".study_lock_ai")      # the AI helper's own saved logins (cookies)
+AI_SITES = {"claude": "https://claude.ai/new", "chatgpt": "https://chatgpt.com/"}
 GITHUB_REPO = "adibuddin905-web/study-lock"
 UPDATE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/tags/latest"
 MIN_EXE_BYTES = 5_000_000
@@ -311,6 +313,7 @@ def default_settings():
         "keys": {},
         "pdf_pos": {},               # {pdf path: {"page": n, "zoom": z}} last-read position of every PDF
         "ds": {"domains": [], "channels": []},     # Doubt Solving allow-lists (empty = built-in lists)
+        "ai": False,                                # allow the AI helper (Claude / ChatGPT) in Tapasya; changed between sessions only
         "ds_hist": [],                              # recent study searches (only ones that found study material)
         "self": {"study": 50, "break": 10, "cycles": 4, "audio": "", "audio_url": "", "volume": 70,
                  "pdfs": [], "pdf_state": {}, "pdf_night": True},
@@ -355,6 +358,7 @@ def load_data():
     if old.get("tmode") in ("tapasya", "sangharsh"):
         new["tmode"] = old["tmode"]
     new["invert"] = bool(old.get("invert", False))
+    new["ai"] = bool(old.get("ai", False))
     if isinstance(old.get("ds_hist"), list):
         new["ds_hist"] = [x for x in old["ds_hist"] if isinstance(x, str)][:30]
     if isinstance(old.get("ds"), dict):
@@ -4437,7 +4441,7 @@ button:hover{background:#30363d}button.go{background:#4f8cff;border-color:#4f8cf
  <div id="qwrap"><input id="q" placeholder="Ask an academic question, e.g. Explain electromagnetic induction" autocomplete="off" spellcheck="false"><button id="clr" title="Clear">&times;</button><div id="dd"></div></div>
  <button class="go" id="go">Search</button><span id="busy"></span><button class="exit" id="exit">Exit Doubt Solving</button></div>
 <div id="fix"></div><div id="msg"></div>
-<div id="tabs"><button id="tw" class="on">Web results <span id="cw"></span></button><button id="tv">Videos <span id="cv"></span></button></div>
+<div id="tabs"><button id="tw" class="on">Web results <span id="cw"></span></button><button id="tv">Videos <span id="cv"></span></button><span id="aib" style="display:none;margin-left:auto"><span style="color:#8b949e;font-size:12px">AI helper:</span> <button id="aic">Claude</button> <button id="aig">ChatGPT</button></span></div>
 <div id="body"><div id="list"></div>
  <div id="view"><iframe id="pf" sandbox="" referrerpolicy="no-referrer"></iframe>
   <div id="player"><div id="pbox"><div id="cover"><div style="font-size:16px">Video finished</div><div>Search another doubt, or pick a video from the list.</div></div></div>
@@ -4454,6 +4458,9 @@ var KIND={fix:'Did you mean',topic:'Topic',ncert:'NCERT',question:'Question',rel
 function showMsg(t,h){var m=$('msg');m.innerHTML=t?esc(t)+(h?'<div class="hint">'+esc(h)+'</div>':''):'';m.style.display=t?'block':'none';}
 function busy(on){$('busy').style.display=on?'inline-block':'none';}
 function thumb(id){return '/ds/img?k='+enc(K)+'&u='+enc('https://i.ytimg.com/vi/'+id+'/mqdefault.jpg');}
+function openAi(w){api('/ds/ai','which='+w).then(function(r){if(!r||!r.ok)showMsg('The AI helper is off.','Switch it on in the main window: Doubt Solving sites, between sessions.');});}
+$('aic').onclick=function(){openAi('claude');};$('aig').onclick=function(){openAi('chatgpt');};
+api('/ds/aiinfo').then(function(r){if(r&&r.on)$('aib').style.display='inline';}).catch(function(){});
 /* ---- suggestions */
 function hideDd(){$('dd').style.display='none';sel=-1;}
 function drawDd(){
@@ -4628,6 +4635,14 @@ class LectureServer:
                     return self._json(srv.ds.related(first("v")))
                 if path == "/ds/hist":
                     return self._json({"items": list(a.data["settings"].get("ds_hist", []))[:12]})
+                if path == "/ds/aiinfo":
+                    return self._json({"on": bool(a.data["settings"].get("ai"))})
+                if path == "/ds/ai":
+                    w = first("which")
+                    if not a.data["settings"].get("ai") or w not in AI_SITES:
+                        return self._json({"ok": False})
+                    a.q_cmds.put(("aiopen", w))
+                    return self._json({"ok": True})
                 if path == "/ds/histclear":
                     a.q_cmds.put(("dshistclear",))
                     return self._json({"ok": True})
@@ -4732,7 +4747,7 @@ class LectureServer:
                         cfg = a.data["settings"].get("ds", {})
                         srv.ds = DoubtWeb(StudyGuard(cfg.get("domains") or None, cfg.get("channels") or None))
                         srv.ds_on = True
-                        return self._json({"ok": True})
+                        return self._json({"ok": True, "ai": bool(a.data["settings"].get("ai"))})
                     elif path == "/ds_close":
                         srv.ds_on = False
                         srv.ds = None
@@ -4781,6 +4796,49 @@ class LectureServer:
 
     def url(self, path="/"):
         return f"http://127.0.0.1:{self.port}{path}?k={self.token}"
+
+
+AI_BAR_JS = """(function(){if(document.getElementById('slai'))return;var b=document.createElement('div');b.id='slai';
+b.style.cssText='position:fixed;z-index:2147483647;top:8px;left:50%;transform:translateX(-50%);background:#0b0d14;color:#fff;border:1px solid #4f8cff;border-radius:10px;padding:6px 10px;font:13px Segoe UI,sans-serif;display:flex;gap:10px;align-items:center;opacity:.92';
+b.innerHTML='<span>Study AI helper</span>';var x=document.createElement('button');x.textContent='Back to study';
+x.style.cssText='background:#4f8cff;color:#fff;border:0;border-radius:7px;padding:5px 12px;cursor:pointer;font:13px Segoe UI,sans-serif';
+x.onclick=function(){try{window.pywebview.api.close();}catch(e){}};b.appendChild(x);document.documentElement.appendChild(b);})();"""
+
+
+def run_ai(url, normal=False):
+    """Alag process: Claude / ChatGPT in the app's own window (Edge WebView2). Logins are kept in AI_STORE,
+    so the student signs in once. It is NOT Chrome and cannot use a Chrome profile."""
+    try:
+        import webview
+
+        class Api:
+            def close(self):
+                for w in list(webview.windows):
+                    w.destroy()
+
+        win = webview.create_window("Study AI helper", url, js_api=Api(), fullscreen=not normal, on_top=not normal,
+                                    width=1200, height=800, background_color="#0b0d14", easy_drag=False)
+
+        def loaded():
+            try:
+                win.evaluate_js(AI_BAR_JS)
+            except Exception:
+                pass
+        win.events.loaded += loaded
+        gui = "edgechromium" if IS_WIN else None
+        try:
+            os.makedirs(AI_STORE, exist_ok=True)
+            webview.start(gui=gui, private_mode=False, storage_path=AI_STORE)
+        except TypeError:                      # older pywebview: no saved logins
+            webview.start(gui=gui)
+    except Exception:
+        import traceback
+        try:
+            with open(PLAYER_LOG, "a", encoding="utf-8") as f:
+                f.write(time.strftime("%Y-%m-%d %H:%M:%S") + "\n" + traceback.format_exc() + "\n")
+        except Exception:
+            pass
+        sys.exit(1)
 
 
 def run_player(url, aux=False, normal=False):
@@ -5882,6 +5940,7 @@ class App:
         self.pdf_rev = 0             # grows whenever a PDF is added while the study room is open
         self.pdf_focus = -1          # index of the PDF the room should show after such a change
         self.ds_pending = False      # the lock screen asked the room to open Doubt Solving
+        self.ai_proc = None          # the AI helper window (own process), if open
         self.audio_was_playing = False
         self.lec_vid = None
         self.lec_queue = []          # [{"url", "id", "t0"}] for the running lecture session
@@ -6066,7 +6125,38 @@ class App:
             self.l_msg.config(text="Opening your study room\u2026 (2\u20135 seconds)")
         self.root.withdraw()
 
+    def ai_alive(self):
+        p = getattr(self, "ai_proc", None)
+        return p is not None and p.poll() is None
+
+    def open_ai(self, which):
+        """The AI helper (Claude / ChatGPT) in the app's own window. Only when the student switched it on
+        (between sessions) and only from inside Doubt Solving; the lock gives it the screen while it is open."""
+        if which not in AI_SITES or not self.data["settings"].get("ai") or self.ai_alive():
+            return
+        if self.phase == "idle" or not self.lock_enabled():
+            return
+        cmd = [sys.executable]
+        if not getattr(sys, "frozen", False):
+            cmd.append(os.path.abspath(__file__))
+        cmd += ["--ai", AI_SITES[which]]
+        try:
+            self.ai_proc = subprocess.Popen(cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception as e:
+            print("ai launch error", e)
+            self.ai_proc = None
+
+    def _kill_ai(self):
+        if getattr(self, "ai_proc", None) is not None:
+            try:
+                if self.ai_proc.poll() is None:
+                    self.ai_proc.terminate()
+            except Exception:
+                pass
+        self.ai_proc = None
+
     def _kill_player(self):
+        self._kill_ai()
         if self.player is not None:
             try:
                 if self.player.poll() is None:
@@ -6368,6 +6458,12 @@ class App:
         t2.insert("1.0", "\n".join(cfg.get("channels") or DS_DEFAULT_CHANNELS))
         tk.Label(w, text="Only add study sites. Anything you add here can be opened while the screen is locked.",
                  bg=BG, fg=MUTED, font=(FONT, 9)).pack(anchor="w", padx=16, pady=(8, 0))
+        ai_var = tk.BooleanVar(value=bool(self.data["settings"].get("ai")))
+        tk.Checkbutton(w, text="Allow the AI helper (Claude / ChatGPT) inside Doubt Solving", variable=ai_var, bg=BG, fg=TEXT,
+                       selectcolor=SURFACE2, activebackground=BG, activeforeground=TEXT, font=(FONT, 10)).pack(
+            anchor="w", padx=16, pady=(8, 0))
+        tk.Label(w, text="AI answers are not limited to study topics. Off by default; you can only change it between sessions.",
+                 bg=BG, fg=MUTED, font=(FONT, 9)).pack(anchor="w", padx=16)
 
         def save(reset=False):
             if reset:
@@ -6377,6 +6473,7 @@ class App:
                 c = parse_ds_lines(t2.get("1.0", "end"), "channels")
                 cfg["domains"] = [] if sorted(d) == sorted(DS_DEFAULT_DOMAINS) else d
                 cfg["channels"] = [] if sorted(c) == sorted(DS_DEFAULT_CHANNELS) else c
+            self.data["settings"]["ai"] = bool(ai_var.get())
             save_data(self.data)
             w.destroy()
 
@@ -6537,6 +6634,8 @@ class App:
             elif isinstance(c, tuple) and c[0] == "dshistclear":
                 self.data["settings"]["ds_hist"] = []
                 save_data(self.data)
+            elif isinstance(c, tuple) and c[0] == "aiopen":
+                self.open_ai(c[1])
             elif isinstance(c, tuple) and c[0] == "dsack":
                 self.ds_pending = False
             elif isinstance(c, tuple) and c[0] == "pdfadd":
@@ -6943,6 +7042,7 @@ class App:
             self.player_fail += 1
 
     def stop_player(self):
+        self._kill_ai()
         if self.player is not None:
             try:
                 if self.player.poll() is None:
@@ -7111,7 +7211,7 @@ class App:
     # ---------- main loop
     def maintain_lock(self, now, rem, paused):
         alive = self.lecture_tick(now) if self.player_kind else False
-        owns = alive and not self.player_helper
+        owns = (alive and not self.player_helper) or self.ai_alive()
         if not self.lock:
             return
         frac = 1 - rem / max(1, self.phase_total)
@@ -7184,6 +7284,9 @@ def main():
             pass
     if "--pick-pdf" in sys.argv:
         run_pick_pdf(sys.argv[sys.argv.index("--pick-pdf") + 1])
+        return
+    if "--ai" in sys.argv:
+        run_ai(sys.argv[sys.argv.index("--ai") + 1])
         return
     if "--player" in sys.argv:
         run_player(sys.argv[sys.argv.index("--player") + 1], aux="--aux" in sys.argv, normal="--normal" in sys.argv)

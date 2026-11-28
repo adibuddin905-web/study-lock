@@ -2882,6 +2882,8 @@ DS_DEFAULT_DOMAINS = [
     "openstax.org", "libretexts.org", "ck12.org", "hyperphysics.phy-astr.gsu.edu", "physicsclassroom.com",
     "chemguide.co.uk", "mathsisfun.com", "mathworld.wolfram.com", "geeksforgeeks.org", "brilliant.org",
     "pubchem.ncbi.nlm.nih.gov", "nasa.gov", "nist.gov", "ocw.mit.edu",
+    "allen.in", "shaalaa.com", "askiitians.com", "selfstudys.com", "learncbse.in", "tiwariacademy.com", "topperlearning.com",
+    "aakash.ac.in", "teachoo.com",
 ]
 # sites that talk about everything: their pages must pass the content check too
 DS_GENERAL = ("wikipedia.org", "britannica.com", "wikimedia.org")
@@ -4274,11 +4276,26 @@ class DoubtWeb:
             return None, {"blocked": True, "msg": DS_MSG, "hint": DS_HINT}
         return info, None
 
-    def search_web(self, q):
+    def _trims(self, q):
+        """Variants of the query without ONE word the program does not know ('abaalis'): search engines find nothing
+        for a garbled word. Single letters are always dropped. At most 3 variants."""
+        sp = ds_speller()
+        toks = [t for t in q.split() if len(re.sub(r"[^a-z0-9]", "", t.lower())) > 1]
+        unknown = [i for i, t in enumerate(toks) if not any(c.isdigit() for c in t)
+                   and not sp.is_known(re.sub(r"[^a-z']", "", t.lower()))]
+        out = []
+        for i in sorted(unknown, key=lambda i: -len(toks[i]))[:3]:
+            v = " ".join(t for j, t in enumerate(toks) if j != i)
+            if len(toks) > 2 and v.lower() != q.lower() and v not in out:
+                out.append(v)
+        return out
+
+    def search_web(self, q, _q2=None):
         info, blocked = self._gate(q)
         if blocked:
             return blocked
-        q = info["query"]
+        q0 = info["query"]
+        q = _q2 or q0
         sites = "(site:ncert.nic.in OR site:wikipedia.org OR site:khanacademy.org OR site:byjus.com OR site:vedantu.com)"
         jobs = [lambda: self._wiki(q), lambda: self._ddg(q), lambda: self._ddg(f"{q} {sites}"),
                 lambda: self._bing(q)]
@@ -4318,8 +4335,14 @@ class DoubtWeb:
         res = sorted(best.values(), key=lambda r: -r["_s"])
         for r in res:
             r.pop("_s", None)
-        out = {"blocked": False, "results": res[:12], "query": q, "display": info["display"],
+        out = {"blocked": False, "results": res[:12], "query": q0, "display": info["display"],
                "changed": info["changed"], "original": info["original"]}
+        if not res and _q2 is None and errs < len(jobs):
+            for t in self._trims(q0):
+                r2 = self.search_web(q0, _q2=t)
+                if r2.get("results"):
+                    r2["note"] = f"Showing results for: {t}"
+                    return r2
         if not res:
             out["note"] = ("No study material found for this search." if errs < len(jobs)
                            else "Search is not reachable right now. Check the internet connection.")
@@ -4366,6 +4389,11 @@ class DoubtWeb:
             return blocked
         q = info["query"]
         vids = self._yt(q)
+        if vids == []:
+            for t in self._trims(q):
+                vids = self._yt(t)
+                if vids:
+                    break
         out = {"blocked": False, "videos": vids or [], "query": q, "display": info["display"],
                "changed": info["changed"], "original": info["original"]}
         if vids is None:

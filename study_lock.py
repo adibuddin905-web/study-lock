@@ -4577,7 +4577,7 @@ button:hover{background:#30363d}button.go{background:#4f8cff;border-color:#4f8cf
  <div id="qwrap"><input id="q" placeholder="Ask an academic question, e.g. Explain electromagnetic induction" autocomplete="off" spellcheck="false"><button id="clr" title="Clear">&times;</button><div id="dd"></div></div>
  <button class="go" id="go">Search</button><span id="busy"></span><button class="exit" id="exit">Exit Doubt Solving</button></div>
 <div id="fix"></div><div id="msg"></div>
-<div id="tabs"><button id="tw" class="on">Web results <span id="cw"></span></button><button id="tv">Videos <span id="cv"></span></button><span id="aib" style="display:none;margin-left:auto"><span style="color:#8b949e;font-size:12px">AI helper:</span> <button id="aic">Claude</button> <button id="aig">ChatGPT</button> <button id="chb">Google in Chrome</button></span></div>
+<div id="tabs"><button id="tw" class="on">Web results <span id="cw"></span></button><button id="tv">Videos <span id="cv"></span></button><span id="aib" style="margin-left:auto"><span style="color:#8b949e;font-size:12px">AI helper:</span> <button id="aic">Claude</button> <button id="aig">ChatGPT</button> <button id="chb">Google in Chrome</button></span></div>
 <div id="body"><div id="list"></div>
  <div id="view"><iframe id="pf" sandbox="" referrerpolicy="no-referrer"></iframe>
   <div id="player"><div id="pbox"><div id="cover"><div style="font-size:16px">Video finished</div><div>Search another doubt, or pick a video from the list.</div></div></div>
@@ -4599,8 +4599,8 @@ function openChrome(){var q=$('q').value.trim();if(!q){showMsg('Type your questi
  api('/ds/chrome','q='+enc(q)).then(function(r){if(!r)return;if(r.blocked){showMsg(r.msg,r.hint);return;}if(!r.ok){showMsg(r.msg||'Could not open Chrome.','');return;}showMsg('Opening Chrome with: '+r.query,'');setTimeout(function(){showMsg('','');},4000);});}
 $('chb').onclick=openChrome;
 $('aic').onclick=function(){openAi('claude');};$('aig').onclick=function(){openAi('chatgpt');};
-api('/ds/aiinfo').then(function(r){if(!r)return;if(r.on||r.chrome)$('aib').style.display='inline';
- $('aic').style.display=r.on?'':'none';$('aig').style.display=r.on?'':'none';$('chb').style.display=r.chrome?'':'none';}).catch(function(){});
+api('/ds/aiinfo').then(function(r){if(!r)return;
+ $('aic').style.opacity=$('aig').style.opacity=r.on?'':'.5';$('chb').style.opacity=r.chrome?'':'.5';}).catch(function(){});
 /* ---- suggestions */
 function hideDd(){$('dd').style.display='none';sel=-1;}
 function drawDd(){
@@ -6648,12 +6648,12 @@ class App:
         w.configure(bg=BG)
         tk.Label(w, text="Websites allowed in Doubt Solving (one per line)", bg=BG, fg=TEXT, font=(FONT, 11, "bold")).pack(
             anchor="w", padx=16, pady=(14, 4))
-        t1 = tk.Text(w, width=52, height=12, bg=SURFACE2, fg=TEXT, insertbackground=TEXT, relief="flat", font=(FONT, 10))
+        t1 = tk.Text(w, width=52, height=7, bg=SURFACE2, fg=TEXT, insertbackground=TEXT, relief="flat", font=(FONT, 10))
         t1.pack(padx=16)
         t1.insert("1.0", "\n".join(cfg.get("domains") or DS_DEFAULT_DOMAINS))
         tk.Label(w, text="Trusted YouTube channels (part of the name, one per line)", bg=BG, fg=TEXT,
                  font=(FONT, 11, "bold")).pack(anchor="w", padx=16, pady=(12, 4))
-        t2 = tk.Text(w, width=52, height=7, bg=SURFACE2, fg=TEXT, insertbackground=TEXT, relief="flat", font=(FONT, 10))
+        t2 = tk.Text(w, width=52, height=4, bg=SURFACE2, fg=TEXT, insertbackground=TEXT, relief="flat", font=(FONT, 10))
         t2.pack(padx=16)
         t2.insert("1.0", "\n".join(cfg.get("channels") or DS_DEFAULT_CHANNELS))
         tk.Label(w, text="Only add study sites. Anything you add here can be opened while the screen is locked.",

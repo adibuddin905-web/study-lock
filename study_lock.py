@@ -4604,7 +4604,7 @@ button:hover{background:#30363d}button.go{background:#4f8cff;border-color:#4f8cf
  <div id="qwrap"><input id="q" placeholder="Ask an academic question, e.g. Explain electromagnetic induction" autocomplete="off" spellcheck="false"><button id="clr" title="Clear">&times;</button><div id="dd"></div></div>
  <button class="go" id="go">Search</button><span id="busy"></span><button class="exit" id="exit">Exit Doubt Solving</button></div>
 <div id="fix"></div><div id="msg"></div>
-<div id="tabs"><button id="tw" class="on">Web results <span id="cw"></span></button><button id="tv">Videos <span id="cv"></span></button><span id="aib" style="margin-left:auto"><span style="color:#8b949e;font-size:12px">AI helper:</span> <button id="aic">Claude</button> <button id="aig">ChatGPT</button> <button id="chb">Google in Chrome</button></span></div>
+<div id="tabs"><button id="tw" class="on">Web results <span id="cw"></span></button><button id="tv">Videos <span id="cv"></span></button><span id="aib" style="margin-left:auto"><span style="color:#8b949e;font-size:12px">AI helper:</span> <button id="aic">Claude</button> <button id="aig">ChatGPT</button> <button id="chb">Google search</button></span></div>
 <div id="body"><div id="list"></div>
  <div id="view"><iframe id="pf" sandbox="" referrerpolicy="no-referrer"></iframe>
   <div id="player"><div id="pbox"><div id="cover"><div style="font-size:16px">Video finished</div><div>Search another doubt, or pick a video from the list.</div></div></div>
@@ -4623,7 +4623,7 @@ function busy(on){$('busy').style.display=on?'inline-block':'none';}
 function thumb(id){return '/ds/img?k='+enc(K)+'&u='+enc('https://i.ytimg.com/vi/'+id+'/mqdefault.jpg');}
 function openAi(w){api('/ds/ai','which='+w).then(function(r){if(!r||!r.ok)showMsg('The AI helper is off.','Switch it on in the main window: Doubt Solving sites, between sessions.');});}
 function openChrome(){var q=$('q').value.trim();if(!q){showMsg('Type your question first.','');return;}
- api('/ds/chrome','q='+enc(q)).then(function(r){if(!r)return;if(r.blocked){showMsg(r.msg,r.hint);return;}if(!r.ok){showMsg(r.msg||'Could not open Chrome.','');return;}showMsg('Opening Chrome with: '+r.query,'');setTimeout(function(){showMsg('','');},4000);});}
+ api('/ds/chrome','q='+enc(q)).then(function(r){if(!r)return;if(r.blocked){showMsg(r.msg,r.hint);return;}if(!r.ok){showMsg(r.msg||'Could not open Google.','');return;}showMsg('Opening Google for: '+r.query,'');setTimeout(function(){showMsg('','');},4000);});}
 $('chb').onclick=openChrome;
 $('aic').onclick=function(){openAi('claude');};$('aig').onclick=function(){openAi('chatgpt');};
 api('/ds/aiinfo').then(function(r){if(!r)return;
@@ -4807,15 +4807,10 @@ class LectureServer:
                 if path == "/ds/chrome":
                     st = a.data["settings"]
                     if not st.get("chrome"):
-                        return self._json({"ok": False, "msg": "The Chrome button is off. Switch it on in the main window: Doubt Solving sites, between sessions."})
+                        return self._json({"ok": False, "msg": "The Google button is off. Switch it on in the main window: Doubt Solving sites, between sessions."})
                     info, blocked = srv.ds._gate(first("q"))
                     if blocked:
                         return self._json(blocked)
-                    prof = st.get("chrome_profile") or CHROME_PROFILE_DEFAULT
-                    if not chrome_exe():
-                        return self._json({"ok": False, "msg": "Chrome was not found on this PC."})
-                    if not chrome_profile_ok(prof):
-                        return self._json({"ok": False, "msg": f"Chrome profile '{prof}' was not found. Check the profile name in the Doubt Solving sites window."})
                     a.q_cmds.put(("chrome", "https://www.google.com/search?q=" + urllib.parse.quote(info["query"])))
                     return self._json({"ok": True, "query": info["display"]})
                 if path == "/ds/ai":
@@ -4983,12 +4978,15 @@ class LectureServer:
 
 AI_BAR_JS = """(function(){if(document.getElementById('slai'))return;var b=document.createElement('div');b.id='slai';
 b.style.cssText='position:fixed;z-index:2147483647;top:8px;left:50%;transform:translateX(-50%);background:#0b0d14;color:#fff;border:1px solid #4f8cff;border-radius:10px;padding:6px 10px;font:13px Segoe UI,sans-serif;display:flex;gap:10px;align-items:center;opacity:.92';
-b.innerHTML='<span>Study AI helper</span>';var x=document.createElement('button');x.textContent='Back to study';
+b.innerHTML='<span>Study window</span>';var x=document.createElement('button');x.textContent='Back to study';
 x.style.cssText='background:#4f8cff;color:#fff;border:0;border-radius:7px;padding:5px 12px;cursor:pointer;font:13px Segoe UI,sans-serif';
 x.onclick=function(){try{window.pywebview.api.close();}catch(e){}};b.appendChild(x);document.documentElement.appendChild(b);})();"""
 
 
 def run_ai(url, normal=False):
+    if not (url.startswith("https://claude.ai/") or url.startswith("https://chatgpt.com/")
+            or url.startswith("https://www.google.com/search?q=")):
+        sys.exit(1)                      # this window only ever opens the addresses the app itself asks for
     """Alag process: Claude / ChatGPT in the app's own window (Edge WebView2). Logins are kept in AI_STORE,
     so the student signs in once. It is NOT Chrome and cannot use a Chrome profile."""
     try:
@@ -6336,25 +6334,22 @@ class App:
         return any(win_window_alive(h) for h in list(getattr(self, "chrome_wins", ())))
 
     def open_chrome(self, url):
-        """Tapasya only, switched on by the student between sessions: the study-checked Google search in a Chrome
-        window of the chosen profile. That window is NOT filtered - the lock only makes room for it."""
+        """Tapasya only, switched on by the student between sessions: the study-checked Google search, shown in the
+        app's OWN window (Edge WebView2, same window kind as the AI helper). That window is NOT filtered."""
         st = self.data["settings"]
         if not st.get("chrome") or self.phase == "idle" or not self.lock_enabled() or not str(url).startswith("https://www.google.com/search?q="):
             ds_log(f"chrome: request ignored (on={st.get('chrome')}, phase={self.phase}, lock={self.lock_enabled()})")
             return
-        exe = chrome_exe()
-        if not exe:
-            ds_log("chrome: chrome.exe not found")
-            return
-        before = win_chrome_windows()
+        self._kill_ai()                              # one extra window at a time
+        cmd = [sys.executable]
+        if not getattr(sys, "frozen", False):
+            cmd.append(os.path.abspath(__file__))
+        cmd += ["--ai", url]
         try:
-            subprocess.Popen([exe, f"--profile-directory={st.get('chrome_profile') or CHROME_PROFILE_DEFAULT}",
-                              "--new-window", url], close_fds=True)
-            ds_log(f"chrome: started {exe} with profile {st.get('chrome_profile') or CHROME_PROFILE_DEFAULT}")
+            self.ai_proc = subprocess.Popen(cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except Exception as e:
-            ds_log(f"chrome launch error: {e}")
-            return
-        self.chrome_pending = (before, time.time() + 20)
+            ds_log(f"google window launch error: {e}")
+            self.ai_proc = None
 
     def chrome_tick(self):
         """Puts the new Chrome window in front of the study room (both are always-on-top), and notices when it closes."""
@@ -6699,16 +6694,10 @@ class App:
         tk.Label(w, text="AI answers are not limited to study topics. Off by default; you can only change it between sessions.",
                  bg=BG, fg=MUTED, font=(FONT, 9)).pack(anchor="w", padx=16)
         ch_var = tk.BooleanVar(value=bool(self.data["settings"].get("chrome")))
-        tk.Checkbutton(w, text="Allow a Chrome window (Google search) from Doubt Solving", variable=ch_var, bg=BG, fg=TEXT,
+        tk.Checkbutton(w, text="Allow Google search from Doubt Solving (opens in this app's own window)", variable=ch_var, bg=BG, fg=TEXT,
                        selectcolor=SURFACE2, activebackground=BG, activeforeground=TEXT, font=(FONT, 10)).pack(
             anchor="w", padx=16, pady=(8, 0))
-        prow = tk.Frame(w, bg=BG)
-        prow.pack(anchor="w", padx=16)
-        tk.Label(prow, text="Chrome profile folder name:", bg=BG, fg=MUTED, font=(FONT, 9)).pack(side="left")
-        pf_var = tk.StringVar(value=self.data["settings"].get("chrome_profile") or CHROME_PROFILE_DEFAULT)
-        tk.Entry(prow, textvariable=pf_var, width=16, bg=SURFACE2, fg=TEXT, insertbackground=TEXT, relief="flat").pack(
-            side="left", padx=8, ipady=3)
-        tk.Label(w, text="Chrome pages are NOT limited to study topics - the study filter only checks what you search. Off by default.",
+        tk.Label(w, text="Google pages are NOT limited to study topics - the study filter only checks what you search. Off by default.",
                  bg=BG, fg=MUTED, font=(FONT, 9)).pack(anchor="w", padx=16)
 
         def save(reset=False):
@@ -6721,8 +6710,6 @@ class App:
                 cfg["channels"] = [] if sorted(c) == sorted(DS_DEFAULT_CHANNELS) else c
             self.data["settings"]["ai"] = bool(ai_var.get())
             self.data["settings"]["chrome"] = bool(ch_var.get())
-            pn = str(pf_var.get()).strip()
-            self.data["settings"]["chrome_profile"] = pn if re.fullmatch(r"[A-Za-z0-9 _-]{1,40}", pn) else CHROME_PROFILE_DEFAULT
             save_data(self.data)
             w.destroy()
 

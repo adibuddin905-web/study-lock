@@ -4333,6 +4333,7 @@ class DoubtWeb:
         self.fetch = fetch or ds_fetch
         self.videos = collections.OrderedDict()      # approved video id -> {"title","channel"}
         self.sug = None
+        self.google_fn = None        # set by the server on Windows: Google results through a hidden browser window
         self.pages_seen = 0
 
     # ---- helpers
@@ -4400,9 +4401,11 @@ class DoubtWeb:
         sites = "(site:ncert.nic.in OR site:wikipedia.org OR site:khanacademy.org OR site:byjus.com OR site:vedantu.com)"
         jobs = [lambda: self._wiki(q), lambda: self._ddg(q), lambda: self._ddg(f"{q} {sites}"),
                 lambda: self._bing(q)]
+        if self.google_fn is not None:
+            jobs.append(lambda: self.google_fn(q))
         raw, errs = [], 0
         from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=4) as ex:
+        with ThreadPoolExecutor(max_workers=5) as ex:
             futs = [ex.submit(j) for j in jobs]
             for f in futs:
                 try:
@@ -4427,11 +4430,13 @@ class DoubtWeb:
             bonus = 3 if host.endswith(("ncert.nic.in", "ncert.gov.in", "nptel.ac.in")) else (
                 2 if not self.guard.is_general(host) else 1)
             rel = (sum(3 for t in qt if t in tl) + sum(1 for t in qt if t in sl_ and t not in tl)
-                   + min(a_, 6) * 0.5 + bonus + 2.0 / (1 + it.get("rank", 0)))
+                   + min(a_, 6) * 0.5 + bonus + 2.0 / (1 + it.get("rank", 0)) + (2.5 if it.get("src") == "g" else 0))
             if u in best:
                 best[u]["_s"] = max(best[u]["_s"], rel) + 1.0          # found by more than one search source
                 continue
             badge = next((n for d, n in self.BADGES if host == d or host.endswith("." + d)), "")
+            if it.get("src") == "g" and not badge:
+                badge = "Google"
             best[u] = {"url": u, "title": title, "snippet": snip[:260], "host": host, "badge": badge, "_s": rel}
         res = sorted(best.values(), key=lambda r: -r["_s"])
         for r in res:
@@ -4925,6 +4930,7 @@ class LectureServer:
                         cfg = a.data["settings"].get("ds", {})
                         srv.ds = DoubtWeb(StudyGuard(cfg.get("domains") or None, cfg.get("channels") or None))
                         srv.ds_on = True
+                        srv.ds.google_fn = ds_google if IS_WIN else None
                         return self._json({"ok": True, "ai": bool(a.data["settings"].get("ai"))})
                     elif path == "/ds_close":
                         srv.ds_on = False
@@ -4981,6 +4987,82 @@ b.style.cssText='position:fixed;z-index:2147483647;top:8px;left:50%;transform:tr
 b.innerHTML='<span>Study window</span>';var x=document.createElement('button');x.textContent='Back to study';
 x.style.cssText='background:#4f8cff;color:#fff;border:0;border-radius:7px;padding:5px 12px;cursor:pointer;font:13px Segoe UI,sans-serif';
 x.onclick=function(){try{window.pywebview.api.close();}catch(e){}};b.appendChild(x);document.documentElement.appendChild(b);})();"""
+
+
+GJS = """(function(){try{var out=[],seen={};
+document.querySelectorAll('a h3').forEach(function(h){var a=h.closest('a');if(!a)return;var u=a.href||'';
+var m=u.match(/[?&]q=(https?[^&]+)/);if(u.indexOf('google.')>-1&&m)u=decodeURIComponent(m[1]);
+if(!/^https?:/.test(u)||/^https?:\\/\\/[^\\/]*google\\./.test(u)||seen[u])return;seen[u]=1;
+var box=a.closest('div.g,div.tF2Cxc,div[data-hveid]')||(a.parentElement&&a.parentElement.parentElement&&a.parentElement.parentElement.parentElement);
+var sn=box?box.querySelector('div[data-sncf],.VwiC3b,div.IsZvec,span.aCOpRe'):null;
+out.push({title:h.innerText||'',url:u,snippet:sn?(sn.innerText||''):''});});return JSON.stringify(out);}catch(e){return '[]';}})()"""
+GJS_CONSENT = """(function(){var b=[].slice.call(document.querySelectorAll('button,input[type=submit]')).filter(function(x){
+return /accept all|i agree|agree|accept/i.test((x.innerText||x.value||''));})[0];if(b){b.click();return 'clicked';}return '';})()"""
+
+
+def run_gsearch(q, outfile):
+    """Separate process: asks Google for the results in a hidden Edge WebView2 window (a real browser, so Google answers
+    normally) and writes [{title,url,snippet}] to outfile. No Chrome, no login, no API key."""
+    result = []
+    try:
+        import webview
+        win = webview.create_window("search", "https://www.google.com/search?hl=en&gl=in&num=10&pws=0&q=" + urllib.parse.quote(q),
+                                    hidden=True, width=1000, height=800)
+
+        def work():
+            nonlocal result
+            time.sleep(1.5)
+            for _ in range(14):
+                try:
+                    r = win.evaluate_js(GJS)
+                    got = json.loads(r) if r else []
+                except Exception:
+                    got = []
+                if got:
+                    result = got
+                    break
+                try:
+                    win.evaluate_js(GJS_CONSENT)
+                except Exception:
+                    pass
+                time.sleep(1)
+            try:
+                win.destroy()
+            except Exception:
+                pass
+        webview.start(work, gui="edgechromium" if IS_WIN else None)
+    except Exception as e:
+        ds_log(f"google search error: {e}")
+    try:
+        with open(outfile, "w", encoding="utf-8") as f:
+            json.dump(result, f)
+    except Exception:
+        pass
+
+
+def ds_google(q):
+    """Google results through the hidden window above (Windows). [] when anything goes wrong."""
+    if not IS_WIN:
+        return []
+    out = os.path.join(tempfile.gettempdir(), f"sl_g_{secrets.token_hex(6)}.json")
+    cmd = [sys.executable]
+    if not getattr(sys, "frozen", False):
+        cmd.append(os.path.abspath(__file__))
+    cmd += ["--gsearch", out, q]
+    try:
+        subprocess.run(cmd, timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        with open(out, encoding="utf-8") as f:
+            data = json.load(f)
+        return [{"title": str(x.get("title", "")), "url": str(x.get("url", "")), "snippet": str(x.get("snippet", "")), "src": "g"}
+                for x in data if isinstance(x, dict) and str(x.get("url", "")).startswith("http")][:10]
+    except Exception as e:
+        ds_log(f"google search failed: {e}")
+        return []
+    finally:
+        try:
+            os.remove(out)
+        except Exception:
+            pass
 
 
 def run_ai(url, normal=False):
@@ -7560,6 +7642,10 @@ def main():
             pass
     if "--pick-pdf" in sys.argv:
         run_pick_pdf(sys.argv[sys.argv.index("--pick-pdf") + 1])
+        return
+    if "--gsearch" in sys.argv:
+        i = sys.argv.index("--gsearch")
+        run_gsearch(" ".join(sys.argv[i + 2:]), sys.argv[i + 1])
         return
     if "--ai" in sys.argv:
         run_ai(sys.argv[sys.argv.index("--ai") + 1])

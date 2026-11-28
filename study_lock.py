@@ -49,6 +49,71 @@ DATA_FILE = os.path.join(os.path.expanduser("~"), ".study_lock_data.json")
 PLAYER_LOG = os.path.join(os.path.expanduser("~"), ".study_lock_player.log")
 AI_STORE = os.path.join(os.path.expanduser("~"), ".study_lock_ai")      # the AI helper's own saved logins (cookies)
 AI_SITES = {"claude": "https://claude.ai/new", "chatgpt": "https://chatgpt.com/"}
+CHROME_PROFILE_DEFAULT = "Profile 64"
+
+
+def chrome_exe():
+    """Path of chrome.exe on Windows (None when Chrome is not installed)."""
+    cands = []
+    for env in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        base = os.environ.get(env)
+        if base:
+            cands.append(os.path.join(base, "Google", "Chrome", "Application", "chrome.exe"))
+    for c in cands:
+        if os.path.isfile(c):
+            return c
+    import shutil
+    return shutil.which("chrome") or shutil.which("chrome.exe")
+
+
+def chrome_profile_ok(name):
+    base = os.environ.get("LOCALAPPDATA") or ""
+    return bool(name) and os.path.isdir(os.path.join(base, "Google", "Chrome", "User Data", name))
+
+
+def win_chrome_windows():
+    """Handles of the visible Chrome windows (Windows only)."""
+    out = set()
+    if not IS_WIN:
+        return out
+    try:
+        user32 = ctypes.windll.user32
+        proc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+        def cb(h, _):
+            if user32.IsWindowVisible(h):
+                buf = ctypes.create_unicode_buffer(256)
+                user32.GetClassNameW(h, buf, 256)
+                if buf.value == "Chrome_WidgetWin_1":
+                    out.add(h)
+            return True
+        user32.EnumWindows(proc(cb), 0)
+    except Exception:
+        pass
+    return out
+
+
+def win_window_alive(h):
+    try:
+        return bool(ctypes.windll.user32.IsWindow(h)) and bool(ctypes.windll.user32.IsWindowVisible(h))
+    except Exception:
+        return False
+
+
+def win_make_top(h):
+    try:
+        u = ctypes.windll.user32
+        u.SetWindowPos(h, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)       # HWND_TOPMOST, no move/size, show
+        u.SetForegroundWindow(h)
+    except Exception:
+        pass
+
+
+def win_close(h):
+    try:
+        ctypes.windll.user32.PostMessageW(h, 0x0010, 0, 0)                 # WM_CLOSE
+    except Exception:
+        pass
 GITHUB_REPO = "adibuddin905-web/study-lock"
 UPDATE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/tags/latest"
 MIN_EXE_BYTES = 5_000_000
@@ -313,6 +378,8 @@ def default_settings():
         "keys": {},
         "pdf_pos": {},               # {pdf path: {"page": n, "zoom": z}} last-read position of every PDF
         "ds": {"domains": [], "channels": []},     # Doubt Solving allow-lists (empty = built-in lists)
+        "chrome": False,                            # allow a Chrome window (own profile) from Doubt Solving; off by default
+        "chrome_profile": CHROME_PROFILE_DEFAULT,
         "ai": False,                                # allow the AI helper (Claude / ChatGPT) in Tapasya; changed between sessions only
         "ds_hist": [],                              # recent study searches (only ones that found study material)
         "self": {"study": 50, "break": 10, "cycles": 4, "audio": "", "audio_url": "", "volume": 70,
@@ -359,6 +426,9 @@ def load_data():
         new["tmode"] = old["tmode"]
     new["invert"] = bool(old.get("invert", False))
     new["ai"] = bool(old.get("ai", False))
+    new["chrome"] = bool(old.get("chrome", False))
+    if isinstance(old.get("chrome_profile"), str) and re.fullmatch(r"[A-Za-z0-9 _-]{1,40}", old["chrome_profile"].strip() or "x"):
+        new["chrome_profile"] = old["chrome_profile"].strip()
     if isinstance(old.get("ds_hist"), list):
         new["ds_hist"] = [x for x in old["ds_hist"] if isinstance(x, str)][:30]
     if isinstance(old.get("ds"), dict):
@@ -756,6 +826,7 @@ body.inv #yt,body.inv .page,body.inv #ya,body.inv #dsov{filter:invert(1) hue-rot
  <div id="bar">
   <span class="brand" id="brand">Study</span><span class="chip" id="phase">Session</span>
   <b id="timer">--:--</b>
+  <button class="b acc" id="exitb" style="display:none" onclick="studyExit()">Exit &amp; start break</button>
   <div style="position:relative"><button class="b" id="extb" onclick="toggleExt()">+ Time</button>
    <div id="tpop"><div class="lbl">Add time to this session</div>
     <div class="trow2"><button class="b" onclick="extend(5)">+5</button><button class="b" onclick="extend(10)">+10</button><button class="b" onclick="extend(15)">+15</button><button class="b" onclick="extend(30)">+30</button></div>
@@ -890,6 +961,7 @@ $('split').addEventListener('mousedown',function(e){
 });
 function toggleExt(){var p=$('tpop');p.style.display=p.style.display==='block'?'none':'block';if(p.style.display==='block')$('extn').focus();}
 function extend(m){api('/extend',{minutes:m});$('tpop').style.display='none';toast('+'+m+' min added to this session',2500);}
+function studyExit(){api('/study_exit',{});toast('Closing the study room...',2500);}
 function extendCustom(){var m=parseInt($('extn').value,10);if(!m||m<1)return;$('extn').value='';extend(Math.min(180,m));}
 $('extn').addEventListener('keydown',function(e){if(e.key==='Enter')extendCustom();});
 function toggleDrawer(){var d=$('drawer');d.style.display=d.style.display==='block'?'none':'block';if(d.style.display==='block')$('inp').focus();}
@@ -1968,10 +2040,12 @@ function sync(s){
 }
 function renderTop(){
  if(!S)return;
- var paused=(S.phase==='paused'),rem=paused?S.paused_rem:(S.phase_end-Date.now())/1000;
+ var paused=(S.phase==='paused'),rem=paused?S.paused_rem:(S.phase_end-Date.now())/1000,done=!!S.study_wait&&!paused;
+ if(done)rem=0;
+ $('exitb').style.display=done?'':'none';
  $('timer').textContent=tm(rem);
- var low=!paused&&rem<=60&&rem>0;$('timer').style.color=low?'#d29922':'';$('extb').className='b'+(low?' acc':'');
- $('phase').textContent=paused?'Paused':('Session '+S.cycle+' of '+S.cycles);
+ var low=!paused&&rem<=60&&(rem>0||done);$('timer').style.color=low?'#d29922':'';$('extb').className='b'+(low?' acc':'');
+ $('phase').textContent=paused?'Paused':(done?'Time is up':('Session '+S.cycle+' of '+S.cycles));
  var f=1-rem/Math.max(1,S.phase_total);$('prog').style.width=Math.max(0,Math.min(1,f))*100+'%';
  $('prog').style.background=paused?'#d29922':'';
 }
@@ -4503,7 +4577,7 @@ button:hover{background:#30363d}button.go{background:#4f8cff;border-color:#4f8cf
  <div id="qwrap"><input id="q" placeholder="Ask an academic question, e.g. Explain electromagnetic induction" autocomplete="off" spellcheck="false"><button id="clr" title="Clear">&times;</button><div id="dd"></div></div>
  <button class="go" id="go">Search</button><span id="busy"></span><button class="exit" id="exit">Exit Doubt Solving</button></div>
 <div id="fix"></div><div id="msg"></div>
-<div id="tabs"><button id="tw" class="on">Web results <span id="cw"></span></button><button id="tv">Videos <span id="cv"></span></button><span id="aib" style="display:none;margin-left:auto"><span style="color:#8b949e;font-size:12px">AI helper:</span> <button id="aic">Claude</button> <button id="aig">ChatGPT</button></span></div>
+<div id="tabs"><button id="tw" class="on">Web results <span id="cw"></span></button><button id="tv">Videos <span id="cv"></span></button><span id="aib" style="display:none;margin-left:auto"><span style="color:#8b949e;font-size:12px">AI helper:</span> <button id="aic">Claude</button> <button id="aig">ChatGPT</button> <button id="chb">Google in Chrome</button></span></div>
 <div id="body"><div id="list"></div>
  <div id="view"><iframe id="pf" sandbox="" referrerpolicy="no-referrer"></iframe>
   <div id="player"><div id="pbox"><div id="cover"><div style="font-size:16px">Video finished</div><div>Search another doubt, or pick a video from the list.</div></div></div>
@@ -4521,8 +4595,12 @@ function showMsg(t,h){var m=$('msg');m.innerHTML=t?esc(t)+(h?'<div class="hint">
 function busy(on){$('busy').style.display=on?'inline-block':'none';}
 function thumb(id){return '/ds/img?k='+enc(K)+'&u='+enc('https://i.ytimg.com/vi/'+id+'/mqdefault.jpg');}
 function openAi(w){api('/ds/ai','which='+w).then(function(r){if(!r||!r.ok)showMsg('The AI helper is off.','Switch it on in the main window: Doubt Solving sites, between sessions.');});}
+function openChrome(){var q=$('q').value.trim();if(!q){showMsg('Type your question first.','');return;}
+ api('/ds/chrome','q='+enc(q)).then(function(r){if(!r)return;if(r.blocked){showMsg(r.msg,r.hint);return;}if(!r.ok){showMsg(r.msg||'Could not open Chrome.','');return;}showMsg('Opening Chrome with: '+r.query,'');setTimeout(function(){showMsg('','');},4000);});}
+$('chb').onclick=openChrome;
 $('aic').onclick=function(){openAi('claude');};$('aig').onclick=function(){openAi('chatgpt');};
-api('/ds/aiinfo').then(function(r){if(r&&r.on)$('aib').style.display='inline';}).catch(function(){});
+api('/ds/aiinfo').then(function(r){if(!r)return;if(r.on||r.chrome)$('aib').style.display='inline';
+ $('aic').style.display=r.on?'':'none';$('aig').style.display=r.on?'':'none';$('chb').style.display=r.chrome?'':'none';}).catch(function(){});
 /* ---- suggestions */
 function hideDd(){$('dd').style.display='none';sel=-1;}
 function drawDd(){
@@ -4698,7 +4776,21 @@ class LectureServer:
                 if path == "/ds/hist":
                     return self._json({"items": list(a.data["settings"].get("ds_hist", []))[:12]})
                 if path == "/ds/aiinfo":
-                    return self._json({"on": bool(a.data["settings"].get("ai"))})
+                    return self._json({"on": bool(a.data["settings"].get("ai")), "chrome": bool(a.data["settings"].get("chrome"))})
+                if path == "/ds/chrome":
+                    st = a.data["settings"]
+                    if not st.get("chrome"):
+                        return self._json({"ok": False, "msg": "The Chrome button is off. Switch it on in the main window: Doubt Solving sites, between sessions."})
+                    info, blocked = srv.ds._gate(first("q"))
+                    if blocked:
+                        return self._json(blocked)
+                    prof = st.get("chrome_profile") or CHROME_PROFILE_DEFAULT
+                    if not chrome_exe():
+                        return self._json({"ok": False, "msg": "Chrome was not found on this PC."})
+                    if not chrome_profile_ok(prof):
+                        return self._json({"ok": False, "msg": f"Chrome profile '{prof}' was not found. Check the profile name in the Doubt Solving sites window."})
+                    a.q_cmds.put(("chrome", "https://www.google.com/search?q=" + urllib.parse.quote(info["query"])))
+                    return self._json({"ok": True, "query": info["display"]})
                 if path == "/ds/ai":
                     w = first("which")
                     if not a.data["settings"].get("ai") or w not in AI_SITES:
@@ -4799,6 +4891,8 @@ class LectureServer:
                         a.q_cmds.put(("audio", body.get("cmd"), body.get("v")))
                     elif path == "/extend":
                         a.q_cmds.put(("extend", body.get("minutes")))
+                    elif path == "/study_exit":
+                        a.q_cmds.put(("studyexit",))
                     elif path == "/speed":
                         a.q_cmds.put(("speed", body.get("v")))
                     elif path == "/invert":
@@ -5953,7 +6047,7 @@ def recolor(widget, mp):
 
 
 # ----------------------------------------------------------------- application
-LOCK_ATTRS = ("l_ring", "l_msg", "l_entry", "l_lb", "l_count", "l_play", "l_vol", "lv_doubt", "l_prayer",
+LOCK_ATTRS = ("l_exit", "l_ring", "l_msg", "l_entry", "l_lb", "l_count", "l_play", "l_vol", "lv_doubt", "l_prayer",
               "l_extra", "v_ext", "calc_box", "l_audio_lbl", "l_inv")
 
 
@@ -6003,6 +6097,9 @@ class App:
         self.pdf_focus = -1          # index of the PDF the room should show after such a change
         self.ds_pending = False      # the lock screen asked the room to open Doubt Solving
         self.ai_proc = None          # the AI helper window (own process), if open
+        self.chrome_wins = set()     # Chrome windows opened from Doubt Solving
+        self.chrome_pending = None   # (windows that existed before, deadline) while waiting for the new window
+        self.study_wait = False      # the study time is over, the room stays open until the student presses Exit
         self.audio_was_playing = False
         self.lec_vid = None
         self.lec_queue = []          # [{"url", "id", "t0"}] for the running lecture session
@@ -6208,6 +6305,46 @@ class App:
             print("ai launch error", e)
             self.ai_proc = None
 
+    def chrome_alive(self):
+        return any(win_window_alive(h) for h in list(getattr(self, "chrome_wins", ())))
+
+    def open_chrome(self, url):
+        """Tapasya only, switched on by the student between sessions: the study-checked Google search in a Chrome
+        window of the chosen profile. That window is NOT filtered - the lock only makes room for it."""
+        st = self.data["settings"]
+        if not st.get("chrome") or self.phase == "idle" or not self.lock_enabled() or not str(url).startswith("https://www.google.com/search?q="):
+            return
+        exe = chrome_exe()
+        if not exe:
+            return
+        before = win_chrome_windows()
+        try:
+            subprocess.Popen([exe, f"--profile-directory={st.get('chrome_profile') or CHROME_PROFILE_DEFAULT}",
+                              "--new-window", url], close_fds=True)
+        except Exception as e:
+            print("chrome launch error", e)
+            return
+        self.chrome_pending = (before, time.time() + 20)
+
+    def chrome_tick(self):
+        """Puts the new Chrome window in front of the study room (both are always-on-top), and notices when it closes."""
+        p = getattr(self, "chrome_pending", None)
+        if not p:
+            return
+        before, deadline = p
+        new = win_chrome_windows() - before - set(self.chrome_wins)
+        for h in new:
+            self.chrome_wins.add(h)
+            win_make_top(h)
+        if time.time() > deadline or (new and time.time() > deadline - 17):
+            self.chrome_pending = None
+
+    def _close_chrome(self):
+        for h in list(getattr(self, "chrome_wins", ())):
+            win_close(h)
+        self.chrome_wins = set()
+        self.chrome_pending = None
+
     def _kill_ai(self):
         if getattr(self, "ai_proc", None) is not None:
             try:
@@ -6219,6 +6356,7 @@ class App:
 
     def _kill_player(self):
         self._kill_ai()
+        self._close_chrome()
         if self.player is not None:
             try:
                 if self.player.poll() is None:
@@ -6526,6 +6664,18 @@ class App:
             anchor="w", padx=16, pady=(8, 0))
         tk.Label(w, text="AI answers are not limited to study topics. Off by default; you can only change it between sessions.",
                  bg=BG, fg=MUTED, font=(FONT, 9)).pack(anchor="w", padx=16)
+        ch_var = tk.BooleanVar(value=bool(self.data["settings"].get("chrome")))
+        tk.Checkbutton(w, text="Allow a Chrome window (Google search) from Doubt Solving", variable=ch_var, bg=BG, fg=TEXT,
+                       selectcolor=SURFACE2, activebackground=BG, activeforeground=TEXT, font=(FONT, 10)).pack(
+            anchor="w", padx=16, pady=(8, 0))
+        prow = tk.Frame(w, bg=BG)
+        prow.pack(anchor="w", padx=16)
+        tk.Label(prow, text="Chrome profile folder name:", bg=BG, fg=MUTED, font=(FONT, 9)).pack(side="left")
+        pf_var = tk.StringVar(value=self.data["settings"].get("chrome_profile") or CHROME_PROFILE_DEFAULT)
+        tk.Entry(prow, textvariable=pf_var, width=16, bg=SURFACE2, fg=TEXT, insertbackground=TEXT, relief="flat").pack(
+            side="left", padx=8, ipady=3)
+        tk.Label(w, text="Chrome pages are NOT limited to study topics - the study filter only checks what you search. Off by default.",
+                 bg=BG, fg=MUTED, font=(FONT, 9)).pack(anchor="w", padx=16)
 
         def save(reset=False):
             if reset:
@@ -6536,6 +6686,9 @@ class App:
                 cfg["domains"] = [] if sorted(d) == sorted(DS_DEFAULT_DOMAINS) else d
                 cfg["channels"] = [] if sorted(c) == sorted(DS_DEFAULT_CHANNELS) else c
             self.data["settings"]["ai"] = bool(ai_var.get())
+            self.data["settings"]["chrome"] = bool(ch_var.get())
+            pn = str(pf_var.get()).strip()
+            self.data["settings"]["chrome_profile"] = pn if re.fullmatch(r"[A-Za-z0-9 _-]{1,40}", pn) else CHROME_PROFILE_DEFAULT
             save_data(self.data)
             w.destroy()
 
@@ -6696,6 +6849,10 @@ class App:
             elif isinstance(c, tuple) and c[0] == "dshistclear":
                 self.data["settings"]["ds_hist"] = []
                 save_data(self.data)
+            elif isinstance(c, tuple) and c[0] == "studyexit":
+                self.study_exit()
+            elif isinstance(c, tuple) and c[0] == "chrome":
+                self.open_chrome(c[1])
             elif isinstance(c, tuple) and c[0] == "aiopen":
                 self.open_ai(c[1])
             elif isinstance(c, tuple) and c[0] == "dsack":
@@ -6832,6 +6989,7 @@ class App:
             self.root.withdraw()            # Tapasya: the lock screen / full-screen room owns the display
 
     def start_study(self):
+        self.study_wait = False
         self.phase = "study"
         self.phase_total = self.study_min * 60
         self.phase_end = time.time() + self.phase_total
@@ -6853,7 +7011,24 @@ class App:
         if self.pdf_notices:
             self.root.after(400, self.flush_pdf_notices)
 
+    def study_end_wait(self):
+        """The study time is over. Nothing closes: the room (and the lock screen) stay until the student chooses to
+        Exit, or adds more time. Study time stops counting."""
+        self.study_wait = True
+        save_data(self.data)
+        self.refresh_progress()
+        self.beep()
+        if self.lock and hasattr(self, "l_exit"):
+            self.l_exit.pack(side="left", padx=(0, 16))
+            if hasattr(self, "l_msg"):
+                self.l_msg.config(text="Study time is over. Stay as long as you like, add more time, or press Exit to start your break.")
+
+    def study_exit(self):
+        if self.phase == "study" and getattr(self, "study_wait", False):
+            self.finish_study()
+
     def finish_study(self):
+        self.study_wait = False
         self.leave_study_screen()
         save_data(self.data)
         self.phase = "break"
@@ -6872,7 +7047,7 @@ class App:
 
     def pause_session(self):
         """Prayer break: freeze timer, study counting, audio and video. The screen stays locked."""
-        if self.phase not in ("study", "break"):
+        if self.phase not in ("study", "break") or getattr(self, "study_wait", False):
             return
         now = time.time()
         self.paused_rem = max(1.0, self.phase_end - now)
@@ -6926,7 +7101,15 @@ class App:
             m = max(1, min(180, int(float(minutes))))
         except (TypeError, ValueError):
             return False
-        if self.phase == "study":
+        if self.phase == "study" and getattr(self, "study_wait", False):
+            self.study_wait = False                       # more time: back to studying
+            self.phase_end = time.time() + m * 60
+            self.last_tick = time.time()
+            if self.lock and hasattr(self, "l_exit"):
+                self.l_exit.pack_forget()
+                if hasattr(self, "l_msg"):
+                    self.l_msg.config(text="Stay focused. Write doubts below and clear them in your break.")
+        elif self.phase == "study":
             self.phase_end += m * 60
         elif self.phase == "paused" and self.resume_phase == "study":
             self.paused_rem += m * 60
@@ -6980,6 +7163,7 @@ class App:
             self.end_all("Session ended.")
 
     def end_all(self, msg):
+        self.study_wait = False
         self.phase = "idle"
         self.lec_active = False
         self.player_kind = None
@@ -7069,7 +7253,7 @@ class App:
                 "split": lec.get("split", 55), "swap": lec.get("swap", False),
                 "speed": lec.get("speed", 1.0), "keys": self.data["settings"].get("keys", {}),
                 "tmode": self.tmode, "invert": bool(self.data["settings"].get("invert")),
-                "phase": self.phase, "phase_end": self.phase_end * 1000,
+                "phase": self.phase, "phase_end": self.phase_end * 1000, "study_wait": bool(getattr(self, "study_wait", False)),
                 "paused_rem": self.paused_rem, "phase_total": self.phase_total,
                 "cycle": self.cycle, "cycles": self.cycles,
                 "doubts": len(self.data["doubts"]),
@@ -7105,6 +7289,7 @@ class App:
 
     def stop_player(self):
         self._kill_ai()
+        self._close_chrome()
         if self.player is not None:
             try:
                 if self.player.poll() is None:
@@ -7245,6 +7430,9 @@ class App:
 
         erow = tk.Frame(box, bg=LOCK_BG)
         erow.pack(pady=(16, 0))
+        self.l_exit = Btn(erow, "Exit & start break", self.study_exit, "success")
+        if getattr(self, "study_wait", False):
+            self.l_exit.pack(side="left", padx=(0, 16))
         tk.Label(erow, text="Need more time?", bg=LOCK_BG, fg=MUTED, font=(FONT, 10)).pack(side="left", padx=(0, 10))
         for m in (5, 10, 15):
             Btn(erow, f"+{m} min", lambda m=m: self.extend_session(m), "secondary", size=9, padx=12,
@@ -7273,7 +7461,8 @@ class App:
     # ---------- main loop
     def maintain_lock(self, now, rem, paused):
         alive = self.lecture_tick(now) if self.player_kind else False
-        owns = (alive and not self.player_helper) or self.ai_alive()
+        self.chrome_tick()
+        owns = (alive and not self.player_helper) or self.ai_alive() or self.chrome_alive()
         if not self.lock:
             return
         frac = 1 - rem / max(1, self.phase_total)
@@ -7302,11 +7491,15 @@ class App:
             self.refresh_audio_label()
 
         if self.phase == "study":
-            self.add_study(d)
+            waiting = getattr(self, "study_wait", False)
+            if not waiting:
+                self.add_study(d)
             rem = self.phase_end - now
-            self.maintain_lock(now, rem, False)
-            if rem <= 0:
-                self.finish_study()
+            self.maintain_lock(now, max(0.0, rem) if waiting else rem, False)
+            if rem <= 0 and not waiting:
+                self.study_end_wait()
+            elif waiting:
+                pass
             elif now - self.last_save > 20:
                 save_data(self.data)
                 self.last_save = now

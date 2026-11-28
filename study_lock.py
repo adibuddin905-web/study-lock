@@ -77,7 +77,7 @@ def win_chrome_windows():
     if not IS_WIN:
         return out
     try:
-        user32 = ctypes.windll.user32
+        user32 = _user32()
         proc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
 
         def cb(h, _):
@@ -93,25 +93,52 @@ def win_chrome_windows():
     return out
 
 
+def _user32():
+    """user32 with proper 64-bit argument types (without them HWND_TOPMOST = -1 is passed as a 32-bit number and ignored)."""
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    if not getattr(u, "_sl_typed", False):
+        u.IsWindow.argtypes = [wintypes.HWND]
+        u.IsWindowVisible.argtypes = [wintypes.HWND]
+        u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+        u.SetForegroundWindow.argtypes = [wintypes.HWND]
+        u.BringWindowToTop.argtypes = [wintypes.HWND]
+        u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        u._sl_typed = True
+    return u
+
+
+def ds_log(msg):
+    try:
+        with open(PLAYER_LOG, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S") + " " + str(msg) + "\n")
+    except Exception:
+        pass
+
+
 def win_window_alive(h):
     try:
-        return bool(ctypes.windll.user32.IsWindow(h)) and bool(ctypes.windll.user32.IsWindowVisible(h))
+        u = _user32()
+        return bool(u.IsWindow(h)) and bool(u.IsWindowVisible(h))
     except Exception:
         return False
 
 
 def win_make_top(h):
     try:
-        u = ctypes.windll.user32
-        u.SetWindowPos(h, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)       # HWND_TOPMOST, no move/size, show
+        u = _user32()
+        u.ShowWindow(h, 9)                                                  # SW_RESTORE
+        u.SetWindowPos(h, ctypes.c_void_p(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)   # HWND_TOPMOST, keep size/position, show
+        u.BringWindowToTop(h)
         u.SetForegroundWindow(h)
-    except Exception:
-        pass
+    except Exception as e:
+        ds_log(f"chrome window could not be brought to the front: {e}")
 
 
 def win_close(h):
     try:
-        ctypes.windll.user32.PostMessageW(h, 0x0010, 0, 0)                 # WM_CLOSE
+        _user32().PostMessageW(h, 0x0010, 0, 0)                            # WM_CLOSE
     except Exception:
         pass
 GITHUB_REPO = "adibuddin905-web/study-lock"
@@ -6313,16 +6340,19 @@ class App:
         window of the chosen profile. That window is NOT filtered - the lock only makes room for it."""
         st = self.data["settings"]
         if not st.get("chrome") or self.phase == "idle" or not self.lock_enabled() or not str(url).startswith("https://www.google.com/search?q="):
+            ds_log(f"chrome: request ignored (on={st.get('chrome')}, phase={self.phase}, lock={self.lock_enabled()})")
             return
         exe = chrome_exe()
         if not exe:
+            ds_log("chrome: chrome.exe not found")
             return
         before = win_chrome_windows()
         try:
             subprocess.Popen([exe, f"--profile-directory={st.get('chrome_profile') or CHROME_PROFILE_DEFAULT}",
                               "--new-window", url], close_fds=True)
+            ds_log(f"chrome: started {exe} with profile {st.get('chrome_profile') or CHROME_PROFILE_DEFAULT}")
         except Exception as e:
-            print("chrome launch error", e)
+            ds_log(f"chrome launch error: {e}")
             return
         self.chrome_pending = (before, time.time() + 20)
 
@@ -6336,7 +6366,11 @@ class App:
         for h in new:
             self.chrome_wins.add(h)
             win_make_top(h)
+        if new:
+            ds_log(f"chrome: window found and put in front: {sorted(new)}")
         if time.time() > deadline or (new and time.time() > deadline - 17):
+            if time.time() > deadline and not self.chrome_wins:
+                ds_log("chrome: no new Chrome window appeared within 20 seconds")
             self.chrome_pending = None
 
     def _close_chrome(self):

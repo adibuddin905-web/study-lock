@@ -50,6 +50,8 @@ PLAYER_LOG = os.path.join(os.path.expanduser("~"), ".study_lock_player.log")
 AI_STORE = os.path.join(os.path.expanduser("~"), ".study_lock_ai")      # the AI helper's own saved logins (cookies)
 AI_SITES = {"claude": "https://claude.ai/new", "chatgpt": "https://chatgpt.com/"}
 CHROME_PROFILE_DEFAULT = "Profile 64"
+PLANNER_DEFAULT = "https://docs.google.com/spreadsheets/d/1HyuFXtrpxvQADsOpgLUcK0d9kdhSN2_kmzdL9V5B3QA/edit?gid=546455284"
+PLANNER_PREFIX = "https://docs.google.com/spreadsheets/"
 
 
 def chrome_exe():
@@ -405,6 +407,7 @@ def default_settings():
         "keys": {},
         "pdf_pos": {},               # {pdf path: {"page": n, "zoom": z}} last-read position of every PDF
         "ds": {"domains": [], "channels": []},     # Doubt Solving allow-lists (empty = built-in lists)
+        "planner": PLANNER_DEFAULT,                 # the student's own study-planner sheet (button on every window)
         "chrome": False,                            # allow a Chrome window (own profile) from Doubt Solving; off by default
         "chrome_profile": CHROME_PROFILE_DEFAULT,
         "ai": False,                                # allow the AI helper (Claude / ChatGPT) in Tapasya; changed between sessions only
@@ -455,6 +458,8 @@ def load_data():
     new["invert"] = bool(old.get("invert", False))
     new["ai"] = bool(old.get("ai", False))
     new["chrome"] = bool(old.get("chrome", False))
+    if isinstance(old.get("planner"), str) and old["planner"].startswith(PLANNER_PREFIX):
+        new["planner"] = old["planner"][:600]
     if isinstance(old.get("chrome_profile"), str) and re.fullmatch(r"[A-Za-z0-9 _-]{1,40}", old["chrome_profile"].strip() or "x"):
         new["chrome_profile"] = old["chrome_profile"].strip()
     if isinstance(old.get("ds_hist"), list):
@@ -908,6 +913,7 @@ body.inv #yt,body.inv .page,body.inv #ya,body.inv #dsov{filter:invert(1) hue-rot
   <span class="brand" id="brand">Study</span><span class="chip" id="phase">Session</span>
   <b id="timer">--:--</b>
   <button class="b acc" id="exitb" style="display:none" onclick="studyExit()">Exit &amp; start break</button>
+  <button class="b" id="plnb" onclick="api('/planner',{})" title="Open your planner sheet in a window">Planner</button>
   <button class="b" id="toself" style="display:none" onclick="toSelf()">Switch to Self study (Tapasya)</button>
   <div style="position:relative"><button class="b" id="extb" onclick="toggleExt()">+ Time</button>
    <div id="tpop"><div class="lbl">Add time to this session</div>
@@ -4979,6 +4985,8 @@ class LectureServer:
                         a.q_cmds.put(("extend", body.get("minutes")))
                     elif path == "/study_exit":
                         a.q_cmds.put(("studyexit",))
+                    elif path == "/planner":
+                        a.q_cmds.put(("planner",))
                     elif path == "/to_self":
                         a.q_cmds.put(("toself",))
                     elif path == "/speed":
@@ -5124,6 +5132,30 @@ def ds_google(q):
             os.remove(out)
         except Exception:
             pass
+
+
+def run_sheet(url):
+    """The student's planner sheet in a normal, resizable, movable window that stays above the other windows.
+    Same saved logins as the AI window (sign in to Google once)."""
+    if not url.startswith(PLANNER_PREFIX):
+        sys.exit(1)
+    try:
+        import webview
+        try:
+            webview.settings["ALLOW_DOWNLOADS"] = True
+        except Exception:
+            pass
+        webview.create_window("Study planner", url, width=1100, height=720, min_size=(420, 300), resizable=True,
+                              on_top=True, background_color="#0b0d14")
+        gui = "edgechromium" if IS_WIN else None
+        try:
+            os.makedirs(AI_STORE, exist_ok=True)
+            webview.start(gui=gui, private_mode=False, storage_path=AI_STORE)
+        except TypeError:
+            webview.start(gui=gui)
+    except Exception as e:
+        ds_log(f"planner window error: {e}")
+        sys.exit(1)
 
 
 def run_ai(url, normal=False):
@@ -6361,6 +6393,8 @@ class App:
         self.inv_btn.pack(side="bottom", fill="x", padx=14, pady=(0, 8))
         Btn(side, "Doubt Solving sites", self.edit_ds_sites, "secondary", size=9, padx=12, pady=7).pack(
             side="bottom", fill="x", padx=14, pady=(0, 8))
+        Btn(side, "My planner (sheet)", self.open_planner, "primary", size=9, padx=12, pady=7).pack(
+            side="bottom", fill="x", padx=14, pady=(0, 8))
         inner = tk.Frame(box, bg=SURFACE, padx=14, pady=12)
         inner.pack(fill="x", padx=1, pady=1)
         tk.Label(inner, text="TODAY", bg=SURFACE, fg=MUTED, font=(FONT, 8, "bold")).pack(anchor="w")
@@ -6543,6 +6577,36 @@ class App:
                 else:
                     sizes[e.path] = st.st_size
 
+    def sheet_alive(self):
+        p = getattr(self, "sheet_proc", None)
+        return p is not None and p.poll() is None
+
+    def open_planner(self):
+        """The planner button (main window, lock screen, study room): the sheet in its own resizable window."""
+        url = self.data["settings"].get("planner") or PLANNER_DEFAULT
+        if not str(url).startswith(PLANNER_PREFIX):
+            url = PLANNER_DEFAULT
+        self._kill_sheet()
+        cmd = [sys.executable]
+        if not getattr(sys, "frozen", False):
+            cmd.append(os.path.abspath(__file__))
+        cmd += ["--sheet", url]
+        try:
+            self.sheet_proc = subprocess.Popen(cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception as e:
+            ds_log(f"planner launch error: {e}")
+            self.sheet_proc = None
+
+    def _kill_sheet(self):
+        p = getattr(self, "sheet_proc", None)
+        if p is not None:
+            try:
+                if p.poll() is None:
+                    p.terminate()
+            except Exception:
+                pass
+        self.sheet_proc = None
+
     def ai_alive(self):
         p = getattr(self, "ai_proc", None)
         return p is not None and p.poll() is None
@@ -6620,6 +6684,7 @@ class App:
         self.ai_proc = None
 
     def _kill_player(self):
+        self._kill_sheet()
         self._kill_ai()
         self._close_chrome()
         if self.player is not None:
@@ -6929,6 +6994,10 @@ class App:
             anchor="w", padx=16, pady=(8, 0))
         tk.Label(w, text="AI answers are not limited to study topics. Off by default; you can only change it between sessions.",
                  bg=BG, fg=MUTED, font=(FONT, 9)).pack(anchor="w", padx=16)
+        tk.Label(w, text="Planner sheet link (Google Sheets):", bg=BG, fg=MUTED, font=(FONT, 9)).pack(anchor="w", padx=16, pady=(8, 0))
+        pl_var = tk.StringVar(value=self.data["settings"].get("planner") or PLANNER_DEFAULT)
+        tk.Entry(w, textvariable=pl_var, width=60, bg=SURFACE2, fg=TEXT, insertbackground=TEXT, relief="flat").pack(
+            anchor="w", padx=16, ipady=3)
         ch_var = tk.BooleanVar(value=bool(self.data["settings"].get("chrome")))
         tk.Checkbutton(w, text="Allow Google search from Doubt Solving (opens in this app's own window)", variable=ch_var, bg=BG, fg=TEXT,
                        selectcolor=SURFACE2, activebackground=BG, activeforeground=TEXT, font=(FONT, 10)).pack(
@@ -6946,6 +7015,8 @@ class App:
                 cfg["channels"] = [] if sorted(c) == sorted(DS_DEFAULT_CHANNELS) else c
             self.data["settings"]["ai"] = bool(ai_var.get())
             self.data["settings"]["chrome"] = bool(ch_var.get())
+            pu = str(pl_var.get()).strip()
+            self.data["settings"]["planner"] = pu[:600] if pu.startswith(PLANNER_PREFIX) else PLANNER_DEFAULT
             save_data(self.data)
             w.destroy()
 
@@ -7106,6 +7177,8 @@ class App:
             elif isinstance(c, tuple) and c[0] == "dshistclear":
                 self.data["settings"]["ds_hist"] = []
                 save_data(self.data)
+            elif isinstance(c, tuple) and c[0] == "planner":
+                self.open_planner()
             elif isinstance(c, tuple) and c[0] == "toself":
                 self.lecture_to_self()
             elif isinstance(c, tuple) and c[0] == "studyexit":
@@ -7547,6 +7620,7 @@ class App:
             self.player_fail += 1
 
     def stop_player(self):
+        self._kill_sheet()
         self._kill_ai()
         self._close_chrome()
         if self.player is not None:
@@ -7682,6 +7756,7 @@ class App:
         self._prayer_btn(bottom).pack(side="left")
         Btn(bottom, "Calculator", self.toggle_lock_calc, "secondary").pack(side="left", padx=(12, 0))
         Btn(bottom, "Read PDF", self.read_pdf_now, "secondary").pack(side="left", padx=(12, 0))
+        Btn(bottom, "My planner", self.open_planner, "secondary").pack(side="left", padx=(12, 0))
         Btn(bottom, "DOUBT SOLVING", self.open_doubt_solving, "warn").pack(side="left", padx=(12, 0))
         self.l_inv = Btn(bottom, "Normal colors" if THEME == "light" else "Invert colors", self.toggle_invert,
                          "secondary")
@@ -7722,7 +7797,7 @@ class App:
         alive = self.lecture_tick(now) if self.player_kind else False
         self.chrome_tick()
         self.dl_tick(now)
-        owns = (alive and not self.player_helper) or self.ai_alive() or self.chrome_alive()
+        owns = (alive and not self.player_helper) or self.ai_alive() or self.chrome_alive() or self.sheet_alive()
         if not self.lock:
             return
         frac = 1 - rem / max(1, self.phase_total)
@@ -7800,6 +7875,9 @@ def main():
             pass
     if "--pick-pdf" in sys.argv:
         run_pick_pdf(sys.argv[sys.argv.index("--pick-pdf") + 1])
+        return
+    if "--sheet" in sys.argv:
+        run_sheet(sys.argv[sys.argv.index("--sheet") + 1])
         return
     if "--gsearch" in sys.argv:
         i = sys.argv.index("--gsearch")

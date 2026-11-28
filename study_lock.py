@@ -5140,6 +5140,10 @@ def run_ai(url, normal=False):
                 for w in list(webview.windows):
                     w.destroy()
 
+        try:
+            webview.settings["ALLOW_DOWNLOADS"] = True          # PDFs can be downloaded; the app then opens them in the reader
+        except Exception:
+            pass
         win = webview.create_window("Study AI helper", url, js_api=Api(), fullscreen=not normal, on_top=not normal,
                                     width=1200, height=800, background_color="#0b0d14", easy_drag=False)
 
@@ -6492,6 +6496,53 @@ class App:
             self.l_msg.config(text="Opening your study room\u2026 (2\u20135 seconds)")
         self.root.withdraw()
 
+    def dl_folders(self):
+        h = os.path.expanduser("~")
+        return [os.path.join(h, n) for n in ("Downloads", "Desktop", "Documents")]
+
+    def dl_start(self):
+        self.dl_t0 = time.time()
+        self.dl_done = set()
+        self.dl_sizes = {}
+        self.dl_until = time.time() + 60
+
+    def dl_tick(self, now):
+        """A PDF downloaded in the AI / Google window shows up in the study room's PDF reader by itself.
+        Watches the Downloads, Desktop and Documents folders while that window is open (and a minute after)."""
+        if self.ai_alive():
+            self.dl_until = now + 60
+        elif now > getattr(self, "dl_until", 0):
+            return
+        if now - getattr(self, "_dl_chk", 0) < 1.0:
+            return
+        self._dl_chk = now
+        t0 = getattr(self, "dl_t0", now) - 2
+        done = self.__dict__.setdefault("dl_done", set())
+        sizes = self.__dict__.setdefault("dl_sizes", {})
+        for folder in self.dl_folders():
+            try:
+                entries = list(os.scandir(folder))
+            except Exception:
+                continue
+            for e in entries:
+                try:
+                    if not e.name.lower().endswith(".pdf") or not e.is_file():
+                        continue
+                    st = e.stat()
+                except Exception:
+                    continue
+                if st.st_mtime < t0 or e.path in done or st.st_size <= 0:
+                    continue
+                if sizes.get(e.path) == st.st_size:          # same size twice in a row: the download has finished
+                    done.add(e.path)
+                    if self._add_pdfs_runtime([e.path]) >= 0:
+                        ds_log(f"downloaded PDF opened in the reader: {e.path}")
+                        self._kill_ai()
+                        self.dl_until = 0
+                        return
+                else:
+                    sizes[e.path] = st.st_size
+
     def ai_alive(self):
         p = getattr(self, "ai_proc", None)
         return p is not None and p.poll() is None
@@ -6508,6 +6559,7 @@ class App:
             cmd.append(os.path.abspath(__file__))
         cmd += ["--ai", AI_SITES[which]]
         try:
+            self.dl_start()
             self.ai_proc = subprocess.Popen(cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except Exception as e:
             print("ai launch error", e)
@@ -6529,6 +6581,7 @@ class App:
             cmd.append(os.path.abspath(__file__))
         cmd += ["--ai", url]
         try:
+            self.dl_start()
             self.ai_proc = subprocess.Popen(cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except Exception as e:
             ds_log(f"google window launch error: {e}")
@@ -7668,6 +7721,7 @@ class App:
     def maintain_lock(self, now, rem, paused):
         alive = self.lecture_tick(now) if self.player_kind else False
         self.chrome_tick()
+        self.dl_tick(now)
         owns = (alive and not self.player_helper) or self.ai_alive() or self.chrome_alive()
         if not self.lock:
             return

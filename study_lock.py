@@ -5004,6 +5004,7 @@ class LectureServer:
                     elif path == "/ds_close":
                         srv.ds_on = False
                         srv.ds = None
+                        a.q_cmds.put(("dsleft",))
                     elif path == "/ds_ack":
                         a.q_cmds.put(("dsack",))
                     elif path == "/pdf_pick":
@@ -5134,6 +5135,56 @@ def ds_google(q):
             pass
 
 
+ZOOM_STEPS = (0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0)
+ZOOM_JS = """(function(){if(window.__slz)return;window.__slz=1;function z(d){try{window.pywebview.api.zoom(d);}catch(e){}}
+window.addEventListener('keydown',function(e){if(!(e.ctrlKey||e.metaKey)||e.altKey)return;var k=e.key;
+if(k==='+'||k==='='||k==='Add'){e.preventDefault();e.stopPropagation();z(1);}
+else if(k==='-'||k==='_'||k==='Subtract'){e.preventDefault();e.stopPropagation();z(-1);}
+else if(k==='0'){e.preventDefault();e.stopPropagation();z(0);}},true);
+window.addEventListener('wheel',function(e){if(!e.ctrlKey)return;e.preventDefault();z(e.deltaY<0?1:-1);},{passive:false,capture:true});})()"""
+
+
+def planner_zoom_apply(win, f):
+    """Sets the page zoom of a pywebview window (Edge WebView2 ZoomFactor). Falls back to CSS zoom."""
+    try:
+        n = win.native
+        wv = None
+        for path in (("browser", "web_view"), ("web_view",), ("browser", "webview"), ("webview",)):
+            o = n
+            for p in path:
+                o = getattr(o, p, None)
+                if o is None:
+                    break
+            if o is not None and hasattr(o, "ZoomFactor"):
+                wv = o
+                break
+        if wv is None:
+            raise AttributeError("no WebView2 control")
+
+        def setz():
+            wv.ZoomFactor = f
+        try:
+            from System import Func, Type
+            n.Invoke(Func[Type](lambda: (setz(), None)[1]))
+        except Exception:
+            setz()
+        return True
+    except Exception:
+        try:
+            win.evaluate_js(f"document.documentElement.style.zoom='{f}'")
+        except Exception:
+            pass
+        return False
+
+
+def planner_zoom_step(cur, d):
+    """Next zoom factor: d=+1 bigger, -1 smaller, 0 back to 100%."""
+    if d == 0:
+        return 1.0
+    i = min(range(len(ZOOM_STEPS)), key=lambda k: abs(ZOOM_STEPS[k] - cur))
+    return ZOOM_STEPS[max(0, min(len(ZOOM_STEPS) - 1, i + (1 if d > 0 else -1)))]
+
+
 def run_sheet(url):
     """The student's planner sheet in a normal, resizable, movable window that stays above the other windows.
     Same saved logins as the AI window (sign in to Google once)."""
@@ -5145,8 +5196,37 @@ def run_sheet(url):
             webview.settings["ALLOW_DOWNLOADS"] = True
         except Exception:
             pass
-        webview.create_window("Study planner", url, width=1100, height=720, min_size=(420, 300), resizable=True,
-                              on_top=True, background_color="#0b0d14")
+        zfile = os.path.join(AI_STORE, "planner_zoom.txt")
+        try:
+            zoom = float(open(zfile).read().strip())
+        except Exception:
+            zoom = 1.0
+        state = {"z": zoom}
+        holder = {}
+
+        class Api:
+            def zoom(self, d):
+                state["z"] = planner_zoom_step(state["z"], int(d))
+                planner_zoom_apply(holder["w"], state["z"])
+                try:
+                    os.makedirs(AI_STORE, exist_ok=True)
+                    with open(zfile, "w") as f:
+                        f.write(str(state["z"]))
+                except Exception:
+                    pass
+
+        win = webview.create_window("Study planner", url, js_api=Api(), width=1100, height=720, min_size=(420, 300),
+                                    resizable=True, on_top=True, background_color="#0b0d14")
+        holder["w"] = win
+
+        def loaded():
+            try:
+                win.evaluate_js(ZOOM_JS)
+                if state["z"] != 1.0:
+                    planner_zoom_apply(win, state["z"])
+            except Exception:
+                pass
+        win.events.loaded += loaded
         gui = "edgechromium" if IS_WIN else None
         try:
             os.makedirs(AI_STORE, exist_ok=True)
@@ -6381,6 +6461,8 @@ class App:
         for key, label in (("self", "Self Study"), ("lecture", "Lecture"), ("calc", "Calculator"),
                            ("stopwatch", "Stopwatch"), ("progress", "Progress")):
             self._nav_item(side, key, label)
+        Btn(side, "My planner (sheet)", self.open_planner, "primary", size=10, padx=12, pady=9).pack(
+            side="top", fill="x", padx=14, pady=(16, 0))
 
         box = tk.Frame(side, bg=BORDER)
         box.pack(side="bottom", fill="x", padx=14, pady=16)
@@ -6392,8 +6474,6 @@ class App:
         self.inv_btn = Btn(side, "Invert colors", self.toggle_invert, "secondary", size=9, padx=12, pady=7)
         self.inv_btn.pack(side="bottom", fill="x", padx=14, pady=(0, 8))
         Btn(side, "Doubt Solving sites", self.edit_ds_sites, "secondary", size=9, padx=12, pady=7).pack(
-            side="bottom", fill="x", padx=14, pady=(0, 8))
-        Btn(side, "My planner (sheet)", self.open_planner, "primary", size=9, padx=12, pady=7).pack(
             side="bottom", fill="x", padx=14, pady=(0, 8))
         inner = tk.Frame(box, bg=SURFACE, padx=14, pady=12)
         inner.pack(fill="x", padx=1, pady=1)
@@ -6964,8 +7044,28 @@ class App:
         """Tapasya only: the DOUBT SOLVING button of the lock screen. Opens the room with the study-only browser."""
         if self.phase == "idle" or not self.lock_enabled():
             return
+        alive = self.player is not None and self.player.poll() is None and not self.player_helper
+        if not alive and not getattr(self, "ds_room_temp", False):
+            # the room is opened only for Doubt Solving: remember how it was, to go back to the lock screen afterwards
+            self.ds_room_temp = True
+            self.ds_prev_room = (self.player_kind, self.player_helper)
         self.ds_pending = True
         self._ensure_room()
+
+    def ds_left(self):
+        """The student left Doubt Solving. If the study room was opened only for it (nothing else to show in it), close
+        the room again: back to the lock screen, as it was before."""
+        if not getattr(self, "ds_room_temp", False):
+            return
+        self.ds_room_temp = False
+        if self.pdf_list or self.lec_active or self.phase not in ("study", "paused"):
+            return                                   # a PDF was opened (or a lecture runs): the room is needed
+        kind, helper = getattr(self, "ds_prev_room", (None, False))
+        self.player_kind, self.player_helper = kind, helper
+        self.player_closed = False
+        self.player_fail = 0
+        self.player_started = 0
+        self._kill_player()                          # a helper room (audio only) is started again by the lock loop
 
     def edit_ds_sites(self):
         """Main window: the allow-lists of Doubt Solving. Only between sessions, so it cannot be loosened while locked."""
@@ -7177,6 +7277,8 @@ class App:
             elif isinstance(c, tuple) and c[0] == "dshistclear":
                 self.data["settings"]["ds_hist"] = []
                 save_data(self.data)
+            elif isinstance(c, tuple) and c[0] == "dsleft":
+                self.ds_left()
             elif isinstance(c, tuple) and c[0] == "planner":
                 self.open_planner()
             elif isinstance(c, tuple) and c[0] == "toself":
@@ -7321,6 +7423,7 @@ class App:
             self.root.withdraw()            # Tapasya: the lock screen / full-screen room owns the display
 
     def start_study(self):
+        self.ds_room_temp = False
         self.study_wait = False
         self.phase = "study"
         self.phase_total = self.study_min * 60

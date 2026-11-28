@@ -6971,9 +6971,9 @@ class App:
                 self.q_cmds.put(("pdfadd", added))     # remembered in the list of this mode (main thread saves it)
         return first
 
-    def pick_pdf_external(self):
-        """Called from the room (server thread): the file dialog runs in its own small process so that it
-        appears above the full-screen room. Returns the index of the first chosen PDF or -1."""
+    def _pick_pdf_paths(self):
+        """The file dialog runs in its own small process, so that it appears above the lock screen and the full-screen
+        room (a dialog of this process would stay hidden behind them). Returns the chosen paths."""
         out = os.path.join(tempfile.gettempdir(), f"studylock_pick_{secrets.token_hex(4)}.json")
         cmd = [sys.executable]
         if not getattr(sys, "frozen", False):
@@ -6989,17 +6989,33 @@ class App:
             os.remove(out)
         except Exception:
             pass
-        return self._add_pdfs_runtime(paths) if isinstance(paths, list) else -1
+        return paths if isinstance(paths, list) else []
+
+    def pick_pdf_external(self):
+        """Called from the room (server thread). Returns the index of the first chosen PDF or -1."""
+        return self._add_pdfs_runtime(self._pick_pdf_paths())
 
     def read_pdf_now(self):
         """Choose a PDF from the PC and read it in the study room - works in Tapasya (also while locked)
-        and in Sangharsh, during a session."""
+        and in Sangharsh, during a session. The dialog opens in its own process (above the lock screen) and the
+        window stays responsive meanwhile."""
         if self.phase == "idle":
             messagebox.showinfo(APP_NAME, "Start a session first. PDFs you add with 'Add PDF' open in the reader.")
             return
-        parent = self.lock if self.lock else self.root
-        paths = filedialog.askopenfilenames(parent=parent, title="Choose PDF files to read",
-                                            filetypes=[("PDF files", "*.pdf")])
+        if getattr(self, "pdf_picking", False):
+            return
+        self.pdf_picking = True
+
+        def work():
+            try:
+                paths = self._pick_pdf_paths()
+            except Exception:
+                paths = []
+            self.q_cmds.put(("pdfpicked", paths))
+        threading.Thread(target=work, daemon=True).start()
+
+    def finish_read_pdf(self, paths):
+        self.pdf_picking = False
         if not paths:
             return
         if self._add_pdfs_runtime(paths) < 0:
@@ -7277,6 +7293,8 @@ class App:
             elif isinstance(c, tuple) and c[0] == "dshistclear":
                 self.data["settings"]["ds_hist"] = []
                 save_data(self.data)
+            elif isinstance(c, tuple) and c[0] == "pdfpicked":
+                self.finish_read_pdf(c[1])
             elif isinstance(c, tuple) and c[0] == "dsleft":
                 self.ds_left()
             elif isinstance(c, tuple) and c[0] == "planner":

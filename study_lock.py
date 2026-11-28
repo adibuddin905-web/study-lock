@@ -2952,7 +2952,7 @@ dating girlfriend boyfriend
 """.split()
 _DS_DISTRACT_PHRASES = ["web series", "free fire", "among us", "call of duty", "counter strike", "social media", "youtube shorts",
                         "match highlights", "cricket score", "live score", "movie recommendations", "best movies",
-                        "order online", "online shopping", "music video", "reaction video", "film review", "price list", "cell phone",
+                        "order online", "online shopping", "music video", "reaction video", "film review", "price list", "cell phone", "train simulator", "truck simulator", "car simulator", "farming simulator", "tycoon", "walkthrough", "let's play", "gameplay",
                         "mobile phone", "smart phone", "phone case"]
 _DS_HARD = ["porn", "xxx", "nude", "nudes", "onlyfans", "hentai", "casino", "betting", "satta", "dream11",
             "lottery", "escort", "sex video", "adult video"]
@@ -3013,6 +3013,31 @@ class StudyGuard:
         d = len({m.group(0) for m in _RX_DISTRACT.finditer(t)})
         return a, d, hard
 
+    _QSTART = re.compile(r"^(?:what|why|how|when|where|which|who|whom|whose|explain|define|find|calculate|solve|prove|derive|"
+                         r"state|differentiate|integrate|evaluate|simplify|compare|describe|discuss|name|is|are|was|were|"
+                         r"does|do|did|can|could|will|would|should|if|a|an|the)\b")
+    _QUNIT = re.compile(r"\b\d+(?:\.\d+)?\s*(?:m/s2?|m/s\^2|kg|g|cm|mm|km|m|s|sec|min|hr|n|j|w|v|a|hz|k|mol|ml|l|%|degree|degrees|rad)\b", re.I)
+
+    _QDENY = re.compile(r"\b(?:bomb|explosive|hack\w*|crack\w*|wifi|wi-fi|password|weapon\w*|gun|guns|drug|drugs|weed|cheat\w*|"
+                        r"price|prices|buy|sell|cost|cheap|discount|offer|deal|iphone|android|phone|laptop|youtuber|youtube|"
+                        r"instagram|facebook|whatsapp|tiktok|snapchat|celebrity|actor|actress|singer|song|songs|lyrics|"
+                        r"movie|movies|film|series|anime|game|games|gaming|gamer|date|dating|girlfriend|boyfriend|crush|"
+                        r"kill|murder|suicide|porn\w*|sex\w*|nude|bet|betting|casino|lottery|stock|stocks|crypto|bitcoin|"
+                        r"recipe|restaurant|hotel|flight|ticket|tickets|news|weather|horoscope|joke|jokes|meme|memes)\b", re.I)
+
+    def question_ok(self, text):
+        """A plain question or problem with NO distraction word and nothing harmful. It does not need a syllabus word:
+        what comes back is still filtered (results only from allowed sites and only study-like pages, videos only
+        with a study title), so this cannot open anything that is not study material."""
+        a, d, hard = self.score(text)
+        if hard or d or self._QDENY.search(text or ""):
+            return False
+        t = self.norm(text)
+        words = [w for w in re.findall(r"[a-z]+", t) if len(w) > 1]
+        if len(words) < 3:
+            return False
+        return True                           # anything else without a distraction/harm word: the RESULTS decide
+
     def verdict(self, text, need=2.0):
         a, d, hard = self.score(text)
         if hard:
@@ -3040,7 +3065,7 @@ class StudyGuard:
         if not c:
             return {"ok": False, "query": "", "original": "", "changed": False, "display": ""}
         fixed, changed = ds_speller().fix(c)
-        ok = self.verdict(fixed)
+        ok = self.verdict(fixed) or self.question_ok(fixed)
         return {"ok": ok, "query": fixed, "original": c, "changed": changed, "display": DsSpell.pretty(fixed)}
 
     def check_query(self, q):
@@ -3561,7 +3586,7 @@ yoke york yule zapper zaratite zeal zest zeta zine zinger zone zoography zoologi
 def _ds_english(w):
     """True for an ordinary English word that is spelt like a study word ('decline' ~ 'incline'): never 'corrected'."""
     n = _DS_ENGLISH_NEAR
-    if w in n:
+    if w in n or w in ("india", "china", "japan", "russia", "europe", "africa", "asia", "america", "nepal", "delhi", "mumbai"):
         return True
     for suf, add in (("ing", ""), ("ing", "e"), ("ed", ""), ("ed", "e"), ("es", ""), ("s", ""), ("ly", ""),
                      ("er", ""), ("ers", ""), ("ies", "y"), ("ied", "y")):

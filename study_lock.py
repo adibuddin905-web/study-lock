@@ -416,6 +416,7 @@ def default_settings():
     }
 
 def load_data():
+    flush_saves()
     try:
         with open(DATA_FILE, "r", encoding="utf-8") as f:
             d = json.load(f)
@@ -470,14 +471,63 @@ def load_data():
     d["settings"] = new
     return d
 
+_SAVE_LOCK = threading.Lock()
+_SAVE_STATE = {"text": None, "busy": False}
+_SAVE_EVENT = threading.Event()
+
+
+def _save_writer():
+    while True:
+        _SAVE_EVENT.wait()
+        with _SAVE_LOCK:
+            text, _SAVE_STATE["text"] = _SAVE_STATE["text"], None
+            _SAVE_EVENT.clear()
+            _SAVE_STATE["busy"] = text is not None
+        if text is None:
+            continue
+        try:
+            tmp = DATA_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.replace(tmp, DATA_FILE)
+        except Exception as e:
+            print("save error", e)
+        finally:
+            with _SAVE_LOCK:
+                _SAVE_STATE["busy"] = False
+
+
+_SAVE_THREAD = None
+
+
 def save_data(d):
+    """The snapshot is taken at once (so it is consistent); writing it to the disk happens in a background thread,
+    so a slow disk or antivirus scan can never freeze the window."""
+    global _SAVE_THREAD
     try:
-        tmp = DATA_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(d, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, DATA_FILE)
+        text = json.dumps(d, ensure_ascii=False, separators=(",", ":"))
     except Exception as e:
         print("save error", e)
+        return
+    with _SAVE_LOCK:
+        _SAVE_STATE["text"] = text
+        _SAVE_EVENT.set()
+        if _SAVE_THREAD is None:
+            _SAVE_THREAD = threading.Thread(target=_save_writer, daemon=True)
+            _SAVE_THREAD.start()
+
+
+def flush_saves(timeout=5.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        with _SAVE_LOCK:
+            if _SAVE_STATE["text"] is None and not _SAVE_STATE["busy"]:
+                return
+        time.sleep(0.01)
+
+
+import atexit
+atexit.register(flush_saves)
 
 
 def dark_titlebar(win, dark=True):
@@ -563,6 +613,10 @@ class Audio:
             self.play()
 
     def keep_looping(self):
+        now = time.time()
+        if now - getattr(self, "_loop_t", 0) < 1.5:
+            return
+        self._loop_t = now
         if self.loaded and self.playing:
             _, mode = self._cmd(f"status {self.ALIAS} mode")
             if mode == "stopped":
@@ -854,6 +908,7 @@ body.inv #yt,body.inv .page,body.inv #ya,body.inv #dsov{filter:invert(1) hue-rot
   <span class="brand" id="brand">Study</span><span class="chip" id="phase">Session</span>
   <b id="timer">--:--</b>
   <button class="b acc" id="exitb" style="display:none" onclick="studyExit()">Exit &amp; start break</button>
+  <button class="b" id="toself" style="display:none" onclick="toSelf()">Switch to Self study (Tapasya)</button>
   <div style="position:relative"><button class="b" id="extb" onclick="toggleExt()">+ Time</button>
    <div id="tpop"><div class="lbl">Add time to this session</div>
     <div class="trow2"><button class="b" onclick="extend(5)">+5</button><button class="b" onclick="extend(10)">+10</button><button class="b" onclick="extend(15)">+15</button><button class="b" onclick="extend(30)">+30</button></div>
@@ -988,6 +1043,10 @@ $('split').addEventListener('mousedown',function(e){
 });
 function toggleExt(){var p=$('tpop');p.style.display=p.style.display==='block'?'none':'block';if(p.style.display==='block')$('extn').focus();}
 function extend(m){api('/extend',{minutes:m});$('tpop').style.display='none';toast('+'+m+' min added to this session',2500);}
+var toSelfAsk=0;
+function toSelf(){var b=$('toself');if(!toSelfAsk){toSelfAsk=1;b.textContent='Sure? Click again';b.className='b acc';
+ setTimeout(function(){toSelfAsk=0;b.textContent='Switch to Self study (Tapasya)';b.className='b';},4000);return;}
+ toSelfAsk=0;api('/to_self',{});toast('Switching to self study (Tapasya)...',3000);}
 function studyExit(){api('/study_exit',{});toast('Closing the study room...',2500);}
 function extendCustom(){var m=parseInt($('extn').value,10);if(!m||m<1)return;$('extn').value='';extend(Math.min(180,m));}
 $('extn').addEventListener('keydown',function(e){if(e.key==='Enter')extendCustom();});
@@ -2061,15 +2120,15 @@ function sync(s){
    sv.textContent='Not saved';sv.style.color='#f85149';sv.title=s.pdf.err;}
   else{lastPdfErr='';if(s.pdf.dirty){sv.textContent='Saving...';sv.style.color='#d29922';}else{sv.textContent='Saved';sv.style.color='#3fb950';sv.title='';}}}
  $('dbtn').textContent='Doubts ('+S.doubts+')';
- var ul=$('dlist');ul.innerHTML='';
- (S.doubt_list||[]).forEach(function(t){var li=document.createElement('li');li.textContent=t;ul.insertBefore(li,ul.firstChild);});
+ var dk=JSON.stringify(S.doubt_list||[]);if(dk!==window._dk){window._dk=dk;var ul=$('dlist');ul.innerHTML='';
+ (S.doubt_list||[]).forEach(function(t){var li=document.createElement('li');li.textContent=t;ul.insertBefore(li,ul.firstChild);});}
  if(S.audio&&S.audio.loaded){$('aud').style.display='flex';$('abtn').textContent=S.audio.playing?'Pause audio':'Play audio';if(!dragVol)$('vol').value=S.audio.volume;}
 }
 function renderTop(){
  if(!S)return;
  var paused=(S.phase==='paused'),rem=paused?S.paused_rem:(S.phase_end-Date.now())/1000,done=!!S.study_wait&&!paused;
  if(done)rem=0;
- $('exitb').style.display=done?'':'none';
+ $('exitb').style.display=done?'':'none';$('toself').style.display=(S.mode==='lecture'&&(S.phase==='study'||S.phase==='paused'))?'':'none';
  $('timer').textContent=tm(rem);
  var low=!paused&&rem<=60&&(rem>0||done);$('timer').style.color=low?'#d29922':'';$('extb').className='b'+(low?' acc':'');
  $('phase').textContent=paused?'Paused':(done?'Time is up':('Session '+S.cycle+' of '+S.cycles));
@@ -2092,7 +2151,7 @@ api('/state').then(function(s){
  if(hasPdf)initPdf();
  if(S.yt_audio&&S.yt_audio.id)initYtAudio();
  sync(S);
- setInterval(function(){api('/state').then(sync).catch(function(){});},500);
+ setInterval(function(){api('/state').then(sync).catch(function(){});},900);
  setInterval(renderTop,250);renderTop();
 });
 </script></body></html>
@@ -4920,6 +4979,8 @@ class LectureServer:
                         a.q_cmds.put(("extend", body.get("minutes")))
                     elif path == "/study_exit":
                         a.q_cmds.put(("studyexit",))
+                    elif path == "/to_self":
+                        a.q_cmds.put(("toself",))
                     elif path == "/speed":
                         a.q_cmds.put(("speed", body.get("v")))
                     elif path == "/invert":
@@ -5441,6 +5502,10 @@ class Ring(tk.Canvas):
     def set(self, frac, text, sub="", color=None):
         color = color or ACC
         frac = max(0.0, min(1.0, frac))
+        sig = (round(frac, 4), text, sub, color)
+        if sig == getattr(self, "_sig", None):
+            return
+        self._sig = sig
         self.itemconfigure(self.arc, extent=-359.9 * frac, outline=color)
         self.itemconfigure(self.t, text=text)
         self.itemconfigure(self.sub, text=sub)
@@ -5968,7 +6033,10 @@ class StopwatchView(tk.Frame):
         return self.acc + (time.monotonic() - self.t0 if self.running else 0.0)
 
     def refresh(self):
-        self.lbl.config(text=self.fmt(self.elapsed()))
+        t = self.fmt(self.elapsed())
+        if t != getattr(self, "_t", None):
+            self._t = t
+            self.lbl.config(text=t)
 
     def toggle(self):
         if self.running:
@@ -6377,6 +6445,39 @@ class App:
             v._last = None
         if key == "tapasya" and (self.phase == "study" or (self.phase == "paused" and self.resume_phase == "study")):
             self.engage_lock()          # a Sangharsh session that is already running becomes strict now
+
+    def lecture_to_self(self):
+        """In the middle of a lecture session: leave the lecture and carry on as SELF STUDY in Tapasya (locked).
+        The remaining focus time and the cycle stay as they are; the lecture video stops, the self-study PDFs / audio open."""
+        if self.mode != "lecture" or not (self.phase == "study" or (self.phase == "paused" and self.resume_phase == "study")):
+            return
+        self._kill_player()
+        self.lec_active = False
+        self.mode = "self"
+        self.data["settings"]["tmode"] = "tapasya"
+        save_data(self.data)
+        self.pdf_list = self.pdf_paths("self")
+        self.pdf_rev += 1
+        if self.pdf_list or self.yt_audio.loaded:
+            self.player_kind = "room"
+            self.player_helper = not self.pdf_list
+        else:
+            self.player_kind = None
+            self.player_helper = False
+        self.player_closed = False
+        self.player_fail = 0
+        self.player_started = 0
+        if not self.lock:
+            self.open_lock()
+            self.root.withdraw()
+        if self.lock and hasattr(self, "l_msg"):
+            self.l_msg.config(text=("Opening your self-study room\u2026 (2\u20135 seconds)" if self.player_kind
+                                    else "Self study. Stay focused. Write doubts below and clear them in your break."))
+        if self.yt_audio.loaded and not self.yt_audio.playing:
+            self.yt_audio.start()
+        self.sync_mode_ui()
+        for v in self.views.values():
+            v._last = None
 
     def engage_lock(self):
         """Sangharsh -> Tapasya in the middle of a focus session: lock the screen right away."""
@@ -6952,6 +7053,8 @@ class App:
             elif isinstance(c, tuple) and c[0] == "dshistclear":
                 self.data["settings"]["ds_hist"] = []
                 save_data(self.data)
+            elif isinstance(c, tuple) and c[0] == "toself":
+                self.lecture_to_self()
             elif isinstance(c, tuple) and c[0] == "studyexit":
                 self.study_exit()
             elif isinstance(c, tuple) and c[0] == "chrome":
@@ -7571,7 +7674,8 @@ class App:
         frac = 1 - rem / max(1, self.phase_total)
         color = WARN if paused else (ACC if self.mode == "self" else VIOLET)
         self.l_ring.set(frac, ms(rem), "PAUSED" if paused else f"SESSION {self.cycle} OF {self.cycles}", color)
-        if not owns:   # when the player window is on screen, do not cover it
+        if not owns and now - getattr(self, "_lift_t", 0) >= 0.35:   # when the player window is on screen, do not cover it
+            self._lift_t = now
             self.lock.lift()
             self.lock.attributes("-topmost", True)
             if self.lock.focus_displayof() is None:

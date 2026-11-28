@@ -3655,6 +3655,10 @@ class DsSpell:
             return 3
         best = []
         for c in cands:
+            if c[0] != tok[0] and sorted(c[:2]) != sorted(tok[:2]):
+                continue                      # people rarely mistype the first letter: 'reaching' is not 'breathing'
+            if tok.endswith(("ed", "ing")) and not c.endswith(tok[-2:] if tok.endswith("ed") else "ing"):
+                continue                      # an ordinary 'pulled' / 'falling' is not a typo of 'pulley' / 'fallout'
             dist = ds_osa(tok, c, limit)
             if dist <= limit:
                 best.append((dist, kind(c), -self.weight.get(c, 0), c))
@@ -3759,6 +3763,11 @@ phenol ether ester amide oxide chloride nitrate sulphate sulfate carbonate hydro
 principle theory introduction""".split())
 _DS_SPECIFIC = [w for w in _DS_EXTRA_VOCAB if len(w) >= 6 and w not in _DS_GENERIC_EXTRA] + [
     "quadrilateral", "quadrilaterals", "locomotion", "movement of body"]
+_DS_CONCEPT_PHRASES += """falling from|falls from|fall from|dropped from|is dropped|thrown upward|thrown upwards|thrown downward
+thrown vertically|thrown horizontally|thrown up|projected from|projected with|released from rest|starts from rest|from rest
+at rest|height h|at a height|from a height|from the top of|speed of the|speed of a|moving with a velocity|moving with velocity
+constant speed|uniform speed|constant velocity|distance covered|distance travelled|distance traveled|time taken|slides down|rolls down
+sliding down|rolling down|pulled by a force|pushed by a force|acted upon by|force acts|work done|body of mass|mass of|m/s|m/s2""".replace("\n", "|").split("|")
 _RX_SUBJECT = _ds_rx(_DS_SUBJECT + _DS_SPECIFIC, _DS_PHRASES + _DS_CONCEPT_PHRASES)
 _DS_SPELL = None
 

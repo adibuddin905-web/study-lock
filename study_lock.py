@@ -6,10 +6,11 @@ Two separate modes:
                  study audio, doubts
   * Lecture    : full-screen lock with a YouTube lecture (pause / resume / seek) and an optional PDF
                  beside it (split screen, adjustable)
-Prayer break pauses everything (timer, video, audio); the screen stays locked.
+Prayer break and Break (meals, toilet...) pause everything (timer, video, audio); the screen stays locked.
 Video speed 0.5x-3x with configurable shortcuts. The sidebar 'Update' button updates the exe in place.
 Scientific calculator (sidebar page, lock screen and study room) and a laser pointer in the PDF reader.
-Plus stopwatch, daily hours, streaks and a 14-day chart.
+Plus stopwatch and Day-based progress: Day 1, Day 2... (not calendar dates), each with its own self study,
+lecture, prayer and break time; Day / Week / Month / Quarter / Custom summaries.
 
 Two operating modes (sidebar, MODE):
   * Tapasya   : the strict mode - full-screen lock, key blocking, no early exit (as before).
@@ -150,7 +151,11 @@ try:
     from build_id import BUILD_ID          # written by the GitHub build
 except Exception:
     BUILD_ID = "dev"
-STREAK_MIN_MINUTES = 30          # a day counts for the streak after this much study
+STREAK_MIN_MINUTES = 30          # a Day counts for the streak after this much study
+DAY_CATS = ("self", "lec", "pray", "brk")
+DAY_NAMES = {"self": "Self study", "lec": "Lecture", "pray": "Prayer", "brk": "Break"}
+DAY_GAP = 30                     # seconds: activity closer together than this is one continuous session
+DAY_HOURS_DEFAULT = 16           # length of one Day (changeable in Day settings)
 
 # ----------------------------------------------------------------- theme (dark / inverted = light)
 FONT = "Segoe UI"
@@ -398,10 +403,149 @@ def today_key():
     return dt.date.today().isoformat()
 
 
+# ----- Days: "Day 1, Day 2 ..." instead of calendar dates. A Day starts with the first counted second of a
+# session and lasts `day_len` seconds; a NEW session after that starts the next Day. A session that is still
+# running when the length is reached simply stays in the same Day.
+def _num(x):
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return 0.0
+    return v if (v == v and 0.0 < v < 1e10) else 0.0
+
+
+def new_daylog(legacy_self=0.0, legacy_lec=0.0):
+    return {"v": 1, "day1": "", "days": [], "last": 0.0,
+            "legacy": {"self": float(legacy_self), "lec": float(legacy_lec)}}
+
+
+def parse_day1(text):
+    """'' -> '' (count from the first recorded Day); 2026-11-29 / 29-11-2026 / 29/11/2026 -> ISO date; else None."""
+    t = str(text or "").strip()
+    if not t:
+        return ""
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%d.%m.%Y"):
+        try:
+            return dt.datetime.strptime(t, fmt).date().isoformat()
+        except ValueError:
+            pass
+    return None
+
+
+def clean_daylog(dl, days=None, days_lec=None):
+    """Make sure the stored Day log is well formed. The first time (no log yet) the old calendar hours become
+    the 'Earlier' bucket, which is shown separately and is not part of any Day."""
+    if not isinstance(dl, dict) or dl.get("v") != 1:
+        tot = sum(_num(v) for v in days.values()) if isinstance(days, dict) else 0.0
+        lec = sum(_num(v) for v in days_lec.values()) if isinstance(days_lec, dict) else 0.0
+        lec = min(lec, tot)
+        return new_daylog(tot - lec, lec)
+    out = new_daylog()
+    d1 = parse_day1(dl.get("day1")) if isinstance(dl.get("day1"), str) else ""
+    out["day1"] = d1 or ""
+    out["last"] = _num(dl.get("last"))
+    lg = dl.get("legacy")
+    if isinstance(lg, dict):
+        out["legacy"] = {"self": _num(lg.get("self")), "lec": _num(lg.get("lec"))}
+    recs = dl.get("days")
+    for r in recs if isinstance(recs, list) else []:
+        if isinstance(r, dict) and _num(r.get("s")) > 0:
+            rec = {"s": float(r["s"])}
+            for c in DAY_CATS:
+                rec[c] = _num(r.get(c))
+            out["days"].append(rec)
+    out["days"].sort(key=lambda r: r["s"])
+    return out
+
+
+def day_add(dl, cat, sec, now, day_len):
+    """Add `sec` seconds of `cat` to the current Day (starting the next Day when the last one is over)."""
+    if cat not in DAY_CATS or not (sec > 0):
+        return None
+    days = dl["days"]
+    cur = days[-1] if days else None
+    if cur is None or (now >= cur["s"] + day_len and now - dl.get("last", 0.0) > DAY_GAP):
+        cur = {"s": float(now), "self": 0.0, "lec": 0.0, "pray": 0.0, "brk": 0.0}
+        days.append(cur)
+    cur[cat] += sec
+    dl["last"] = float(now)
+    return cur
+
+
+def day_numbered(dl):
+    """The Days that count: from the 'Day 1 starts on' date onwards. Position + 1 in this list is the Day number."""
+    lim = 0.0
+    d1 = dl.get("day1") or ""
+    if d1:
+        try:
+            lim = dt.datetime.combine(dt.date.fromisoformat(d1), dt.time()).timestamp()
+        except ValueError:
+            lim = 0.0
+    return [r for r in dl["days"] if r["s"] >= lim]
+
+
+def day_study(r):
+    return r["self"] + r["lec"]
+
+
+def day_total(r):
+    return sum(r[c] for c in DAY_CATS)
+
+
+def day_sums(recs):
+    return {c: sum(r[c] for r in recs) for c in DAY_CATS}
+
+
+DAY_SPAN = {"day": 1, "week": 7, "month": 30, "quarter": 90}
+
+
+def day_range(view, n, off, frm, to):
+    """(first, last) Day numbers (1-based, inclusive) shown for a view; (0, 0) when there are no Days.
+    Week / Month / Quarter = the last 7 / 30 / 90 Days (moved back by `off` Days)."""
+    if n <= 0:
+        return 0, 0
+    if view == "custom":
+        a, b = int(frm), int(to)
+    else:
+        b = n - max(0, int(off))
+        a = b - DAY_SPAN.get(view, 1) + 1
+    a = max(1, min(a, n))
+    b = max(1, min(b, n))
+    return (a, b) if a <= b else (b, a)
+
+
+def day_streaks(recs, now, day_len, thr, rest=86400):
+    """(current, best) streak counted in Days with at least `thr` seconds of study. Two Days follow each other
+    when the next one starts no later than `rest` seconds after the previous one ended."""
+    ok = [day_study(r) >= thr for r in recs]
+
+    def linked(i):
+        return recs[i]["s"] <= recs[i - 1]["s"] + day_len + rest
+
+    best = run = 0
+    for i, g in enumerate(ok):
+        if g:
+            run = run + 1 if (i > 0 and ok[i - 1] and linked(i)) else 1
+            best = max(best, run)
+        else:
+            run = 0
+    cur = 0
+    i = len(recs) - 1
+    if i >= 0 and not ok[i] and now < recs[i]["s"] + day_len:
+        i -= 1                                    # the Day that is still running may yet reach the minimum
+    if i >= 0 and ok[i] and now <= recs[i]["s"] + day_len + rest:
+        cur = 1
+        while i > 0 and ok[i - 1] and linked(i):
+            cur += 1
+            i -= 1
+    return cur, best
+
+
 # ----------------------------------------------------------------- data
 def default_settings():
     return {
         "goal": 4,
+        "day_hours": DAY_HOURS_DEFAULT,
         "tmode": "tapasya",          # tapasya = strict lock, sangharsh = normal use without any lock
         "invert": False,             # inverted (light) interface
         "keys": {},
@@ -429,6 +573,7 @@ def load_data():
         d = {}
     d.setdefault("days", {})
     d.setdefault("days_lecture", {})
+    d["daylog"] = clean_daylog(d.get("daylog"), d.get("days"), d.get("days_lecture"))
     d.setdefault("doubts", [])
     st = d.get("settings")
     if not isinstance(st, dict):
@@ -436,6 +581,10 @@ def load_data():
     old = dict(st)                               # settings from the first versions of the app
     new = default_settings()
     new["goal"] = old.get("goal", 4)
+    try:
+        new["day_hours"] = max(1, min(48, int(old.get("day_hours", DAY_HOURS_DEFAULT))))
+    except (TypeError, ValueError):
+        new["day_hours"] = DAY_HOURS_DEFAULT
     if isinstance(old.get("keys"), dict):
         new["keys"] = old["keys"]
     for k in ("study", "break", "cycles"):
@@ -930,6 +1079,7 @@ body.inv #yt,body.inv .page,body.inv #ya,body.inv #dsov{filter:invert(1) hue-rot
   <button class="b" id="cbtn" onclick="toggleCalc()">Calculator</button>
   <button class="b" id="dbtn" onclick="toggleDrawer()">Doubts</button>
   <button class="b warn" id="pbtn" onclick="prayerToggle()">Prayer break</button>
+  <button class="b warn" id="brkbtn" onclick="breakToggle()" title="Meal or toilet break: pauses everything and is counted as Break">Break</button>
   <div id="prog"></div>
  </div>
  <div id="main">
@@ -1060,7 +1210,11 @@ function toggleDrawer(){var d=$('drawer');d.style.display=d.style.display==='blo
 $('pv').addEventListener('mouseenter',function(){hoverPane='pv';});$('pv').addEventListener('mouseleave',function(){hoverPane='';});
 
 /* ================= doubts / audio / prayer ================= */
-function prayerToggle(){api(S&&S.phase==='paused'?'/resume':'/pause',{});}
+function prayerToggle(){if(S&&S.phase==='paused'){if((S.pause_kind||'prayer')==='prayer')api('/resume',{});}else api('/pause',{kind:'prayer'});}
+function breakToggle(){if(S&&S.phase==='paused'){if(S.pause_kind==='break')api('/resume',{});}else api('/pause',{kind:'break'});}
+function setPB(p,k){var a=$('pbtn'),b=$('brkbtn'),ap=p&&k==='prayer',bp=p&&k==='break';
+ a.textContent=ap?'Resume':pbLabel();a.className='b '+(ap?'good':'warn');a.style.opacity=bp?'.35':'';a.style.pointerEvents=bp?'none':'';
+ b.textContent=bp?'Resume':'Break';b.className='b '+(bp?'good':'warn');b.style.opacity=ap?'.35':'';b.style.pointerEvents=ap?'none':'';}
 function toggleInvert(){api('/invert',{on:!(S&&S.invert)});}
 var dsOpen=false,dsAck=false;
 function openDs(){
@@ -1223,11 +1377,10 @@ setInterval(function(){
 function syncPause(){
  var p=(S.phase==='paused');
  if(p&&!prayerPaused){prayerPaused=true;
-  if(ready){var st=player.getPlayerState();wasPlaying=(st===1||st===3);try{player.pauseVideo();}catch(e){}}
-  $('pbtn').textContent='Resume';$('pbtn').className='b good';}
+  if(ready){var st=player.getPlayerState();wasPlaying=(st===1||st===3);try{player.pauseVideo();}catch(e){}}}
  else if(!p&&prayerPaused){prayerPaused=false;
-  $('pbtn').textContent=pbLabel();$('pbtn').className='b warn';
   if(wasPlaying){try{player.playVideo();}catch(e){}}}
+ setPB(p,S.pause_kind||'prayer');
 }
 
 /* ================= PDF reader: tools ================= */
@@ -2120,7 +2273,7 @@ function sync(s){
  $('dsb').style.display=(s.tmode==='tapasya')?'':'none';
  if(s.ds_pending){if(!dsAck){dsAck=true;api('/ds_ack',{});if(!dsOpen)openDs();}}else dsAck=false;
  document.body.classList.toggle('inv',!!s.invert);var ib=$('invb');if(ib)ib.className='b'+(s.invert?' acc':'');
- if(!prayerPaused)$('pbtn').textContent=pbLabel();if(hasVideo)syncQueue();applyYa();
+ if(!prayerPaused)setPB(false,'');if(hasVideo)syncQueue();applyYa();
  if(s.pdf){var sv=$('saved');
   if(s.pdf.err){if(s.pdf.err!==lastPdfErr){lastPdfErr=s.pdf.err;toast('Could not save PDF edits (will keep retrying): '+s.pdf.err,9000);}
    sv.textContent='Not saved';sv.style.color='#f85149';sv.title=s.pdf.err;}
@@ -4976,7 +5129,7 @@ class LectureServer:
                     elif path == "/queue_del":
                         a.q_cmds.put(("lec", "qdel", body.get("id")))
                     elif path == "/pause":
-                        a.q_cmds.put("pause")
+                        a.q_cmds.put(("pause", "break") if body.get("kind") == "break" else "pause")
                     elif path == "/resume":
                         a.q_cmds.put("resume")
                     elif path == "/audio":
@@ -5831,6 +5984,7 @@ class SessionView(tk.Frame):
         self.btn_resume = Btn(li, "Resume", app.resume_session, "success", size=11, pady=11)
         self.btn_skip = Btn(li, "Skip break", app.skip_break, "secondary")
         self.btn_prayer = Btn(li, "Prayer break", app.pause_session, "warn")
+        self.btn_break = Btn(li, "Break", lambda: app.pause_session("break"), "warn")
         self.btn_plus = Btn(li, "+10 min", lambda: app.extend_session(10), "secondary")
         self.btn_room = Btn(li, "Open study room", app.reopen_room, "secondary")
         self.btn_pdf = Btn(li, "Read a PDF from my PC", app.read_pdf_now, "secondary")
@@ -6047,18 +6201,20 @@ class SessionView(tk.Frame):
             return
         self._btnkey = key
         state, strict = key
-        for b in (self.btn_resume, self.btn_skip, self.btn_prayer, self.btn_plus, self.btn_room, self.btn_pdf, self.btn_end):
+        for b in (self.btn_resume, self.btn_skip, self.btn_prayer, self.btn_break, self.btn_plus, self.btn_room, self.btn_pdf, self.btn_end):
             b.pack_forget()
         self.btn_prayer.set_text("Prayer break" if strict else "Pause")
         if state == "break":
             self.btn_skip.pack(fill="x", pady=(8, 0))
             self.btn_prayer.pack(fill="x", pady=(8, 0))
+            self.btn_break.pack(fill="x", pady=(8, 0))
             self.btn_end.pack(fill="x", pady=(8, 0))
         elif state == "paused":
             self.btn_resume.pack(fill="x", pady=(8, 0))
             self.btn_end.pack(fill="x", pady=(8, 0))
         elif state in ("free", "free_room"):
             self.btn_prayer.pack(fill="x", pady=(8, 0))
+            self.btn_break.pack(fill="x", pady=(8, 0))
             self.btn_plus.pack(fill="x", pady=(8, 0))
             self.btn_pdf.pack(fill="x", pady=(8, 0))
             if state == "free_room":
@@ -6092,7 +6248,8 @@ class SessionView(tk.Frame):
             frac = 1 - app.paused_rem / max(1, app.phase_total)
             away = ms(time.time() - app.paused_at)
             vals = (frac, ms(app.paused_rem), "PAUSED", WARN,
-                    f"Prayer break \u00b7 everything is paused ({away}).\nPress Resume when you are back.")
+                    f"{'Break' if app.pause_kind == 'break' else 'Prayer break'} \u00b7 everything is paused ({away}).\n"
+                    "Press Resume when you are back.")
             key, status_fg = "paused", WARN
         else:
             mins = self.s_study.peek()
@@ -6188,76 +6345,188 @@ class StopwatchView(tk.Frame):
         save_data(self.app.data)
         self.reset()
         self.app.refresh_progress()
-        messagebox.showinfo(APP_NAME, f"{hm(e)} added to today's study log.")
+        messagebox.showinfo(APP_NAME, f"{hm(e)} added to your current Day.")
 
 
 class ProgressView(tk.Frame):
+    """Progress by Day (Day 1, Day 2 ...): self study, lecture, prayer and break time."""
+    VIEWS = (("day", "Day"), ("week", "Week"), ("month", "Month"), ("quarter", "Quarter"), ("custom", "Custom"))
+
     def __init__(self, parent, app):
         super().__init__(parent, bg=BG)
         self.app = app
-        page_header(self, "Progress", "Your study hours, streaks and daily goal.")
+        self.view, self.off, self.rng, self.nrecs = "day", 0, (0, 0), 0
+        page_header(self, "Progress", "Your Days: self study, lecture, prayer and break time.")
+
+        ctl = tk.Frame(self, bg=BG)
+        ctl.pack(fill="x")
+        self.vbtn = {}
+        for k, name in self.VIEWS:
+            b = Btn(ctl, name, lambda k=k: self.set_view(k), "secondary", size=10, padx=14, pady=6)
+            b.pack(side="left", padx=(0, 6))
+            self.vbtn[k] = b
+        Btn(ctl, "Day settings", app.edit_day_settings, "secondary", size=10, padx=14, pady=6).pack(side="right")
+        self.nav = tk.Frame(ctl, bg=BG)
+        self.nav.pack(side="right", padx=(0, 10))
+        self.b_prev = Btn(self.nav, "‹", lambda: self.shift(1), "secondary", size=12, padx=12, pady=3)
+        self.b_prev.pack(side="left")
+        self.lbl_rng = tk.Label(self.nav, text="", bg=BG, fg=TEXT, font=(FONT, 10, "bold"), width=24)
+        self.lbl_rng.pack(side="left", padx=6)
+        self.b_next = Btn(self.nav, "›", lambda: self.shift(-1), "secondary", size=12, padx=12, pady=3)
+        self.b_next.pack(side="left")
+        self.cust = tk.Frame(ctl, bg=BG)
+        self.s_from = Stepper(self.cust, "FROM DAY", 1, 1, 1, bg=BG, command=self.refresh)
+        self.s_from.pack(side="left", padx=(0, 10))
+        self.s_to = Stepper(self.cust, "TO DAY", 1, 1, 1, bg=BG, command=self.refresh)
+        self.s_to.pack(side="left")
+        self.lbl_sub = tk.Label(self, text="", bg=BG, fg=MUTED, font=(FONT, 9), anchor="w")
+        self.lbl_sub.pack(fill="x", pady=(8, 0))
 
         grid = tk.Frame(self, bg=BG)
-        grid.pack(fill="x")
+        grid.pack(fill="x", pady=(6, 0))
         self.stat = {}
-        names = (("today", "Today"), ("week", "Last 7 days"), ("total", "All time"),
-                 ("streak", "Current streak"), ("best", "Best streak"))
-        for i, (k, name) in enumerate(names):
+        names = (("study", "Study (self + lecture)", TEXT), ("self", "Self study", ACC), ("lec", "Lecture", VIOLET),
+                 ("pray", "Prayer", WARN), ("brk", "Break", GOOD))
+        for i, (k, name, col) in enumerate(names):
             grid.columnconfigure(i, weight=1, uniform="stat")
-            o, inn = card(grid, pad=14)
+            o, inn = card(grid, pad=12)
             o.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 8, 0))
-            self.stat[k] = tk.Label(inn, text="-", bg=SURFACE, fg=TEXT, font=(FONT, 19, "bold"))
+            self.stat[k] = tk.Label(inn, text="-", bg=SURFACE, fg=TEXT, font=(FONT, 17, "bold"))
             self.stat[k].pack(anchor="w")
-            tk.Label(inn, text=name.upper(), bg=SURFACE, fg=MUTED, font=(FONT, 8, "bold")).pack(anchor="w", pady=(4, 0))
+            tk.Label(inn, text=name.upper(), bg=SURFACE, fg=col if k != "study" else MUTED,
+                     font=(FONT, 8, "bold")).pack(anchor="w", pady=(4, 0))
 
-        go, gi = card(self, "Daily goal")
-        go.pack(fill="x", pady=(12, 0))
+        co, ci = card(self, "Days")
+        co.pack(fill="both", expand=True, pady=(10, 0))
+        leg = tk.Frame(ci, bg=SURFACE)
+        leg.place(relx=1.0, rely=0.0, anchor="ne")
+        for k in DAY_CATS:
+            tk.Label(leg, text="■ " + DAY_NAMES[k], bg=SURFACE, fg=self.colors[k],
+                     font=(FONT, 9, "bold")).pack(side="left", padx=5)
+        self.cv = tk.Canvas(ci, bg=SURFACE, highlightthickness=0, height=170)
+        self.cv.pack(fill="both", expand=True)
+        self.cv.bind("<Configure>", lambda e: self.draw_chart())
+
+        bot = tk.Frame(self, bg=BG)
+        bot.pack(fill="x", pady=(10, 0))
+        bot.columnconfigure(0, weight=3, uniform="bot")
+        bot.columnconfigure(1, weight=2, uniform="bot")
+        so, si = card(bot, "Summary")
+        so.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        self.sbar, self.stxt = {}, {}
+        for k in DAY_CATS:
+            r = tk.Frame(si, bg=SURFACE)
+            r.pack(fill="x", pady=2)
+            tk.Label(r, text=DAY_NAMES[k], bg=SURFACE, fg=self.colors[k], font=(FONT, 9, "bold"), width=10,
+                     anchor="w").pack(side="left")
+            self.stxt[k] = tk.Label(r, text="", bg=SURFACE, fg=TEXT, font=(FONT, 9), width=15, anchor="e")
+            self.stxt[k].pack(side="right")
+            self.sbar[k] = Bar(r, height=8)
+            self.sbar[k].pack(side="left", fill="x", expand=True, padx=6)
+        self.lbl_legacy = tk.Label(si, text="", bg=SURFACE, fg=MUTED, font=(FONT, 8), anchor="w", justify="left",
+                                   wraplength=330)
+        self.lbl_legacy.pack(fill="x", pady=(6, 0))
+
+        go, gi = card(bot, "Goal for this Day")
+        go.grid(row=0, column=1, sticky="nsew")
         row = tk.Frame(gi, bg=SURFACE)
         row.pack(fill="x")
-        self.goal = Stepper(row, "GOAL (HOURS)", app.data["settings"]["goal"], 1, 16, command=self.on_goal)
-        self.goal.pack(side="left", padx=(0, 28))
+        self.goal = Stepper(row, "GOAL (HOURS)", app.data["settings"]["goal"], 1, 24, command=self.on_goal)
+        self.goal.pack(side="left", padx=(0, 14))
         col = tk.Frame(row, bg=SURFACE)
         col.pack(side="left", fill="x", expand=True)
-        self.lbl_goal = tk.Label(col, text="", bg=SURFACE, fg=TEXT, font=(FONT, 11, "bold"))
-        self.lbl_goal.pack(anchor="w")
-        self.lbl_split = tk.Label(col, text="", bg=SURFACE, fg=MUTED, font=(FONT, 9))
-        self.lbl_split.pack(anchor="w", pady=(2, 8))
+        self.lbl_goal = tk.Label(col, text="", bg=SURFACE, fg=TEXT, font=(FONT, 10, "bold"), anchor="w")
+        self.lbl_goal.pack(fill="x")
+        self.lbl_split = tk.Label(col, text="", bg=SURFACE, fg=MUTED, font=(FONT, 8), anchor="w", wraplength=170,
+                                  justify="left")
+        self.lbl_split.pack(fill="x", pady=(2, 6))
         self.bar = Bar(col, height=10)
         self.bar.pack(fill="x")
 
-        co, ci = card(self, "Last 14 days")
-        co.pack(fill="both", expand=True, pady=(12, 0))
-        leg = tk.Frame(ci, bg=SURFACE)
-        leg.place(relx=1.0, rely=0.0, anchor="ne")
-        tk.Label(leg, text="\u25a0 Self study", bg=SURFACE, fg=ACC, font=(FONT, 9, "bold")).pack(side="left", padx=6)
-        tk.Label(leg, text="\u25a0 Lecture", bg=SURFACE, fg=VIOLET, font=(FONT, 9, "bold")).pack(side="left")
-        self.cv = tk.Canvas(ci, bg=SURFACE, highlightthickness=0, height=200)
-        self.cv.pack(fill="both", expand=True)
-        self.cv.bind("<Configure>", lambda e: self.draw_chart())
+    @property
+    def colors(self):
+        """Read from the current theme every time, so Invert colors recolours the chart too."""
+        return {"self": ACC, "lec": VIOLET, "pray": WARN, "brk": GOOD}
 
     def on_goal(self):
         self.app.data["settings"]["goal"] = self.goal.get()
         save_data(self.app.data)
         self.refresh()
 
+    def set_view(self, k):
+        if k == self.view:
+            return
+        self.view, self.off = k, 0
+        if k == "custom":
+            n = self.nrecs
+            self.s_from.var.set(str(max(1, n - 6)))
+            self.s_to.var.set(str(max(1, n)))
+        self.refresh()
+
+    def shift(self, direction):
+        span = DAY_SPAN.get(self.view, 1)
+        self.off = max(0, self.off + direction * span)
+        self.refresh()
+
+    @staticmethod
+    def _fmt_date(rec):
+        return dt.datetime.fromtimestamp(rec["s"]).strftime("%d %b")
+
     def refresh(self):
         app = self.app
-        today = dt.date.today()
-        t = app.secs(today)
-        lec = min(app.secs_lec(today), t)
-        wk = sum(app.secs(today - dt.timedelta(days=i)) for i in range(7))
-        total = sum(app.data["days"].values())
-        cur, best = app.streaks()
-        self.stat["today"].config(text=hm(t))
-        self.stat["week"].config(text=hm(wk))
-        self.stat["total"].config(text=hm(total))
-        self.stat["streak"].config(text=f"{cur} day{'s' if cur != 1 else ''}")
-        self.stat["best"].config(text=f"{best} day{'s' if best != 1 else ''}")
+        recs = app.day_recs()
+        n = self.nrecs = len(recs)
+        if self.view != "custom":
+            self.off = max(0, min(self.off, max(0, n - 1)))
+        for s in (self.s_from, self.s_to):
+            s.hi = max(1, n)
+        a, b = day_range(self.view, n, self.off, self.s_from.peek(), self.s_to.peek())
+        self.rng = (a, b)
+        sel = recs[a - 1:b] if n else []
+        sums = day_sums(sel)
+        tot = sum(sums.values())
+        for k, b_ in self.vbtn.items():
+            b_.set_kind("primary" if k == self.view else "secondary")
+        if self.view == "custom":
+            self.nav.pack_forget()
+            self.cust.pack(side="left", padx=(12, 0))
+        else:
+            self.cust.pack_forget()
+            self.nav.pack(side="right", padx=(0, 10))
+            self.b_prev.enable(self.off < n - 1)
+            self.b_next.enable(self.off > 0)
+        if not n:
+            head, sub = "No Days yet", "Day 1 starts with your next study session."
+        elif a == b:
+            head = f"Day {a} · {self._fmt_date(sel[0])}"
+            sub = f"Day {a} started on {dt.datetime.fromtimestamp(sel[0]['s']).strftime('%A, %d %B %Y at %H:%M')}."
+        else:
+            head = f"Days {a} – {b}"
+            sub = (f"Day {a} ({self._fmt_date(sel[0])}) to Day {b} ({self._fmt_date(sel[-1])}) · "
+                   f"{b - a + 1} Days · {hm(tot)} counted in total")
+        self.lbl_rng.config(text=head)
+        self.lbl_sub.config(text=sub)
+        self.stat["study"].config(text=hm(sums["self"] + sums["lec"]))
+        for k in DAY_CATS:
+            self.stat[k].config(text=hm(sums[k]))
+            frac = (sums[k] / tot) if tot > 0 else 0.0
+            self.sbar[k].set(frac, self.colors[k])
+            self.stxt[k].config(text=f"{hm(sums[k])} · {int(round(frac * 100))}%")
+        lg = app.daylog().get("legacy", {})
+        old = lg.get("self", 0) + lg.get("lec", 0)
+        self.lbl_legacy.config(text=(f"Earlier study from before Days were introduced: {hm(old)} "
+                                     f"(not part of any Day)." if old >= 60 else ""))
+        cd = app.cur_day()
+        t = day_study(cd[1]) if cd else 0.0
         goal = self.goal.peek() * 3600
         done = t >= goal
         self.bar.set(t / goal, GOOD if done else ACC)
-        self.lbl_goal.config(text=f"{hm(t)} of {hm(goal)}" + ("  \u00b7  goal reached" if done else ""))
-        self.lbl_split.config(text=f"Self study {hm(t - lec)}   \u00b7   Lecture {hm(lec)}")
+        if cd:
+            self.lbl_goal.config(text=f"Day {cd[0]}: {hm(t)} of {hm(goal)}" + ("  ·  reached" if done else ""))
+            self.lbl_split.config(text=f"Self study {hm(cd[1]['self'])}  ·  Lecture {hm(cd[1]['lec'])}")
+        else:
+            self.lbl_goal.config(text=f"No Day running · goal {hm(goal)}")
+            self.lbl_split.config(text=f"Your next session starts Day {n + 1}.")
         self.draw_chart()
 
     def draw_chart(self):
@@ -6266,38 +6535,49 @@ class ProgressView(tk.Frame):
         w, h = cv.winfo_width(), cv.winfo_height()
         if w < 80 or h < 80:
             return
-        today = dt.date.today()
-        days = [today - dt.timedelta(days=13 - i) for i in range(14)]
-        tot = [app.secs(d) / 3600 for d in days]
-        lec = [min(app.secs_lec(d) / 3600, t) for d, t in zip(days, tot)]
-        mx = max(max(tot), 1.0)
-        left, pad_b, pad_t = 34, 40, 26
+        recs = app.day_recs()
+        a, b = self.rng
+        sel = recs[a - 1:b] if recs and a else []
+        if not sel:
+            cv.create_text(w / 2, h / 2, text="No Days yet. Start a session and your first Day appears here.",
+                           fill=MUTED, font=(FONT, 10))
+            return
+        n = len(sel)
+        mx = max(max(day_total(r) for r in sel) / 3600, 1.0)
+        left, pad_b, pad_t = 34, 40, 22
         plot_h = h - pad_b - pad_t
         y_base = h - pad_b
-        step = 1 if mx <= 6 else 2
+        step = 1 if mx <= 6 else (2 if mx <= 14 else 4)
         for g in range(step, int(mx) + 1, step):
             y = y_base - plot_h * g / mx
             cv.create_line(left, y, w, y, fill=BORDER, dash=(2, 4))
             cv.create_text(left - 8, y, text=f"{g}h", fill=MUTED, font=(FONT, 8), anchor="e")
         cv.create_line(left, y_base, w, y_base, fill=BORDER)
-        bw = (w - left - 6) / 14
-        for i, d in enumerate(days):
-            x0 = left + i * bw + bw * 0.2
-            x1 = left + (i + 1) * bw - bw * 0.2
-            t, l = tot[i], lec[i]
-            if t > 0:
-                y_mid = y_base - plot_h * (t - l) / mx
-                y_top = y_base - plot_h * t / mx
-                if t - l > 0:
-                    cv.create_rectangle(x0, y_mid, x1, y_base, fill=ACC, outline="")
-                if l > 0:
-                    cv.create_rectangle(x0, y_top, x1, y_mid, fill=VIOLET, outline="")
-                cv.create_text((x0 + x1) / 2, y_top - 9, text=f"{t:.1f}", fill=TEXT, font=(FONT, 8, "bold"))
-            is_today = d == today
-            cv.create_text((x0 + x1) / 2, h - 22, text=d.strftime("%a"), fill=TEXT if is_today else MUTED,
-                           font=(FONT, 8, "bold" if is_today else "normal"))
-            cv.create_text((x0 + x1) / 2, h - 9, text=str(d.day), fill=TEXT if is_today else MUTED,
-                           font=(FONT, 8, "bold" if is_today else "normal"))
+        avail = w - left - 6
+        slot = min(avail / n, 96.0)
+        x_start = left + (avail - slot * n) / 2
+        every = max(1, int(math.ceil(34.0 / slot)))
+        open_n = app.cur_day()[0] if app.cur_day() else -1
+        for i, r in enumerate(sel):
+            num = a + i
+            x0 = x_start + i * slot + slot * 0.18
+            x1 = x_start + (i + 1) * slot - slot * 0.18
+            y = y_base
+            for k in DAY_CATS:
+                hh = r[k] / 3600
+                if hh > 0:
+                    y2 = y - plot_h * hh / mx
+                    cv.create_rectangle(x0, y2, x1, y, fill=self.colors[k], outline="")
+                    y = y2
+            if day_total(r) > 0 and slot >= 26:
+                cv.create_text((x0 + x1) / 2, y - 9, text=f"{day_total(r) / 3600:.1f}", fill=TEXT,
+                               font=(FONT, 8, "bold"))
+            if i % every == 0 or n == 1:
+                cur = num == open_n
+                cv.create_text((x0 + x1) / 2, h - 22, text=f"Day {num}" if slot >= 44 else f"D{num}",
+                               fill=TEXT if cur else MUTED, font=(FONT, 8, "bold" if cur else "normal"))
+                cv.create_text((x0 + x1) / 2, h - 9, text=self._fmt_date(r), fill=TEXT if cur else MUTED,
+                               font=(FONT, 8, "bold" if cur else "normal"))
 
 
 # ----------------------------------------------------------------- live recolouring (Invert colors)
@@ -6339,10 +6619,12 @@ def recolor(widget, mp):
 
 # ----------------------------------------------------------------- application
 LOCK_ATTRS = ("l_exit", "l_ring", "l_msg", "l_entry", "l_lb", "l_count", "l_play", "l_vol", "lv_doubt", "l_prayer",
-              "l_extra", "v_ext", "calc_box", "l_audio_lbl", "l_inv")
+              "l_extra", "v_ext", "calc_box", "l_audio_lbl", "l_inv", "l_break")
 
 
 class App:
+    pause_kind = "prayer"          # prayer | break (why a paused session is paused)
+
     @property
     def audio(self):
         """The active study-audio source: a YouTube link wins over a file."""
@@ -6368,6 +6650,7 @@ class App:
         self.resume_phase = "study"
         self.paused_rem = 0.0
         self.paused_at = 0.0
+        self.pause_kind = "prayer"    # prayer | break: why the session is paused (counted separately)
         self.last_tick = time.time()
         self.last_save = time.time()
         self.lock = None
@@ -6477,7 +6760,7 @@ class App:
             side="bottom", fill="x", padx=14, pady=(0, 8))
         inner = tk.Frame(box, bg=SURFACE, padx=14, pady=12)
         inner.pack(fill="x", padx=1, pady=1)
-        tk.Label(inner, text="TODAY", bg=SURFACE, fg=MUTED, font=(FONT, 8, "bold")).pack(anchor="w")
+        tk.Label(inner, text="THIS DAY", bg=SURFACE, fg=MUTED, font=(FONT, 8, "bold")).pack(anchor="w")
         self.side_today = tk.Label(inner, text="0h 00m", bg=SURFACE, fg=TEXT, font=(FONT, 15, "bold"))
         self.side_today.pack(anchor="w")
         tk.Label(inner, text="STREAK", bg=SURFACE, fg=MUTED, font=(FONT, 8, "bold")).pack(anchor="w", pady=(8, 0))
@@ -6806,44 +7089,112 @@ class App:
         save_data(self.data)
 
     # ---------- data / progress
-    def secs(self, d):
-        return self.data["days"].get(d.isoformat(), 0)
+    def daylog(self):
+        dl = self.data.get("daylog")
+        if not (isinstance(dl, dict) and dl.get("v") == 1 and isinstance(dl.get("days"), list)
+                and isinstance(dl.get("legacy"), dict)):
+            dl = clean_daylog(dl, self.data.get("days"), self.data.get("days_lecture"))
+            self.data["daylog"] = dl
+        return dl
 
-    def secs_lec(self, d):
-        return self.data["days_lecture"].get(d.isoformat(), 0)
+    def day_len(self):
+        try:
+            h = int(self.data["settings"].get("day_hours", DAY_HOURS_DEFAULT))
+        except (KeyError, TypeError, ValueError):
+            h = DAY_HOURS_DEFAULT
+        return max(1, min(48, h)) * 3600
+
+    def add_time(self, cat, sec, now=None):
+        """Count `sec` seconds of self study / lecture / prayer / break in the current Day."""
+        day_add(self.daylog(), cat, sec, time.time() if now is None else now, self.day_len())
 
     def add_study(self, sec, mode=None):
         mode = mode or self.mode
-        k = today_key()
-        self.data["days"][k] = self.data["days"].get(k, 0) + sec
-        if mode == "lecture":
-            self.data["days_lecture"][k] = self.data["days_lecture"].get(k, 0) + sec
+        self.add_time("lec" if mode == "lecture" else "self", sec)
+
+    def day_recs(self):
+        return day_numbered(self.daylog())
+
+    def cur_day(self):
+        """(number, record) of the Day that is running now, or None."""
+        recs = self.day_recs()
+        if not recs:
+            return None
+        now = time.time()
+        r = recs[-1]
+        if now < r["s"] + self.day_len() or now - self.daylog().get("last", 0.0) <= 60:
+            return len(recs), r
+        return None
 
     def streaks(self):
-        thr = STREAK_MIN_MINUTES * 60
-        ok = lambda d: self.secs(d) >= thr
-        d = dt.date.today()
-        if not ok(d):
-            d -= dt.timedelta(days=1)
-        cur = 0
-        while ok(d):
-            cur += 1
-            d -= dt.timedelta(days=1)
-        days = sorted(dt.date.fromisoformat(k) for k, v in self.data["days"].items() if v >= thr)
-        best = run = 0
-        prev = None
-        for x in days:
-            run = run + 1 if prev and (x - prev).days == 1 else 1
-            best = max(best, run)
-            prev = x
-        return cur, best
+        return day_streaks(self.day_recs(), time.time(), self.day_len(), STREAK_MIN_MINUTES * 60)
 
     def refresh_progress(self):
         cur, _ = self.streaks()
-        self.side_today.config(text=hm(self.secs(dt.date.today())))
+        cd = self.cur_day()
+        self.side_today.config(text=hm(day_study(cd[1])) if cd else "0h 00m")
         self.side_streak.config(text=f"{cur} day{'s' if cur != 1 else ''}")
         if self.current_page == "progress":
             self.prog_view.refresh()
+
+    def edit_day_settings(self):
+        """Day length, the date Day 1 starts on, and a full reset (start fresh from Day 1)."""
+        st = self.data["settings"]
+        w = tk.Toplevel(self.root)
+        w.title("Day settings")
+        w.configure(bg=BG)
+        tk.Label(w, text="A Day starts with your first study session and lasts this long. A session that is still\n"
+                         "running when the time is over stays in the same Day; the next session starts the next Day.",
+                 bg=BG, fg=MUTED, font=(FONT, 9), justify="left").pack(anchor="w", padx=16, pady=(14, 8))
+        s_len = Stepper(w, "DAY LENGTH (HOURS)", max(1, min(48, int(st.get("day_hours", DAY_HOURS_DEFAULT)))), 1, 48, bg=BG)
+        s_len.pack(anchor="w", padx=16)
+        tk.Label(w, text="Day 1 starts on (YYYY-MM-DD or DD-MM-YYYY, empty = from the first recorded Day):", bg=BG,
+                 fg=TEXT, font=(FONT, 10, "bold")).pack(anchor="w", padx=16, pady=(14, 4))
+        d1 = tk.StringVar(value=self.daylog().get("day1", ""))
+        row = tk.Frame(w, bg=BG)
+        row.pack(anchor="w", padx=16)
+        tk.Entry(row, textvariable=d1, width=16, bg=SURFACE2, fg=TEXT, insertbackground=TEXT, relief="flat",
+                 font=(FONT, 11)).pack(side="left", ipady=4)
+        Btn(row, "Today", lambda: d1.set(dt.date.today().isoformat()), "secondary", size=9, padx=10, pady=4).pack(
+            side="left", padx=(8, 0))
+        msg = tk.Label(w, text="", bg=BG, fg=WARN, font=(FONT, 9), anchor="w")
+        msg.pack(fill="x", padx=16, pady=(6, 0))
+
+        def save():
+            iso = parse_day1(d1.get())
+            if iso is None:
+                msg.config(text="That date is not valid. Use YYYY-MM-DD, for example 2026-11-29.")
+                return
+            st["day_hours"] = s_len.get()
+            self.daylog()["day1"] = iso
+            save_data(self.data)
+            self.refresh_progress()
+            w.destroy()
+
+        def reset():
+            if self.reset_days():
+                w.destroy()
+
+        brow = tk.Frame(w, bg=BG)
+        brow.pack(fill="x", padx=16, pady=(8, 6))
+        Btn(brow, "Save", save, "primary").pack(side="left")
+        Btn(brow, "Cancel", w.destroy, "secondary").pack(side="right")
+        tk.Frame(w, bg=BORDER, height=1).pack(fill="x", padx=16, pady=(8, 8))
+        Btn(w, "Reset everything and start fresh from Day 1", reset, "danger").pack(anchor="w", padx=16, pady=(0, 14))
+
+    def reset_days(self):
+        """Delete all study history; the next session is Day 1 again."""
+        if self.phase != "idle":
+            messagebox.showinfo(APP_NAME, "Reset between sessions, not during one.")
+            return False
+        if not messagebox.askyesno(APP_NAME, "Delete ALL Days and all study history, and start fresh?\n\n"
+                                              "Your next session will be Day 1. This cannot be undone."):
+            return False
+        self.data["daylog"] = new_daylog()
+        self.data["days"], self.data["days_lecture"] = {}, {}
+        save_data(self.data)
+        self.refresh_progress()
+        return True
 
     # ---------- audio
     def pick_audio(self):
@@ -7272,6 +7623,8 @@ class App:
                 break
             if c == "pause":
                 self.pause_session()
+            elif isinstance(c, tuple) and c[0] == "pause":
+                self.pause_session(c[1])
             elif c == "resume":
                 self.resume_session()
             elif isinstance(c, tuple) and c[0] == "audio":
@@ -7401,7 +7754,7 @@ class App:
             ask_title = "Start focus session"
             ask_text = (f"Your screen will be locked for {study} minutes (strict mode: no exit before the timer ends).\n"
                         f"Then a {brk} minute break. {cyc} session(s) in total.\n\n{extra}"
-                        "Prayer break pauses the timer, video and audio at any time (the screen stays locked).\n"
+                        "Prayer break and Break pause the timer, video and audio at any time (the screen stays locked).\n"
                         "Emergency exit: Ctrl+Alt+Del or Ctrl+Shift+Esc, open Task Manager and end StudyLock.\n\n"
                         "Start now?")
         else:
@@ -7498,10 +7851,12 @@ class App:
         self.audio.pause()
         self.sync_audio_buttons()
 
-    def pause_session(self):
-        """Prayer break: freeze timer, study counting, audio and video. The screen stays locked."""
+    def pause_session(self, kind="prayer"):
+        """Prayer break / Break: freeze timer, study counting, audio and video. The screen stays locked.
+        The paused time is counted as Prayer or Break in the current Day."""
         if self.phase not in ("study", "break") or getattr(self, "study_wait", False):
             return
+        self.pause_kind = "break" if kind == "break" else "prayer"
         now = time.time()
         self.paused_rem = max(1.0, self.phase_end - now)
         self.paused_at = now
@@ -7582,17 +7937,21 @@ class App:
         self.v_ext.set("")
         self.extend_session(m)
 
-    def toggle_pause(self):
+    def toggle_pause(self, kind="prayer"):
         if self.phase == "paused":
-            self.resume_session()
+            if self.pause_kind == kind:             # only the button that paused can resume
+                self.resume_session()
         else:
-            self.pause_session()
+            self.pause_session(kind)
 
     def sync_prayer_btn(self):
-        if self.lock and hasattr(self, "l_prayer"):
+        if self.lock and hasattr(self, "l_prayer") and hasattr(self, "l_break"):
             paused = self.phase == "paused"
-            self.l_prayer.set_text("Resume" if paused else "Prayer break")
-            self.l_prayer.set_kind("success" if paused else "warn")
+            for btn, name, label in ((self.l_prayer, "prayer", "Prayer break"), (self.l_break, "break", "Break")):
+                mine = paused and self.pause_kind == name
+                btn.set_text("Resume" if mine else label)
+                btn.set_kind("success" if mine else "warn")
+                btn.enable(mine or not paused)
 
     def finish_break(self):
         if self.cycle < self.cycles:
@@ -7707,7 +8066,7 @@ class App:
                 "speed": lec.get("speed", 1.0), "keys": self.data["settings"].get("keys", {}),
                 "tmode": self.tmode, "invert": bool(self.data["settings"].get("invert")),
                 "phase": self.phase, "phase_end": self.phase_end * 1000, "study_wait": bool(getattr(self, "study_wait", False)),
-                "paused_rem": self.paused_rem, "phase_total": self.phase_total,
+                "paused_rem": self.paused_rem, "phase_total": self.phase_total, "pause_kind": self.pause_kind,
                 "cycle": self.cycle, "cycles": self.cycles,
                 "doubts": len(self.data["doubts"]),
                 "doubt_list": [d["t"] for d in self.data["doubts"][-8:]],
@@ -7792,9 +8151,9 @@ class App:
 
     # ---------- lock screen
     def _prayer_btn(self, parent):
-        paused = self.phase == "paused"
-        self.l_prayer = Btn(parent, "Resume" if paused else "Prayer break",
-                            lambda: self.root.after(30, self.toggle_pause), "success" if paused else "warn")
+        self.l_prayer = Btn(parent, "Prayer break", lambda: self.root.after(30, lambda: self.toggle_pause("prayer")), "warn")
+        self.l_break = Btn(parent, "Break", lambda: self.root.after(30, lambda: self.toggle_pause("break")), "warn")
+        self.sync_prayer_btn()
         return self.l_prayer
 
     def _lock_doubt_box(self, parent, accent, bg, entry_width, list_height, expand=False):
@@ -7875,6 +8234,7 @@ class App:
         if self.player_kind:
             Btn(bottom, "Retry player", self.retry_player, "secondary").pack(side="left", padx=(0, 12))
         self._prayer_btn(bottom).pack(side="left")
+        self.l_break.pack(side="left", padx=(12, 0))
         Btn(bottom, "Calculator", self.toggle_lock_calc, "secondary").pack(side="left", padx=(12, 0))
         Btn(bottom, "Read PDF", self.read_pdf_now, "secondary").pack(side="left", padx=(12, 0))
         Btn(bottom, "My planner", self.open_planner, "secondary").pack(side="left", padx=(12, 0))
@@ -7962,9 +8322,11 @@ class App:
                 self.last_save = now
                 self.refresh_progress()
         elif self.phase == "paused":
+            self.add_time("brk" if self.pause_kind == "break" else "pray", d)
             if self.resume_phase == "study":
                 self.maintain_lock(now, self.paused_rem, True)
         elif self.phase == "break":
+            self.add_time("brk", d)
             if self.phase_end - now <= 0:
                 self.finish_break()
 

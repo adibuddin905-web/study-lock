@@ -96,6 +96,58 @@ def win_chrome_windows():
     return out
 
 
+def win_taskmgr():
+    """Handle of the visible Task Manager window (the emergency exit), or 0. Found by its window class, so it works
+    although Task Manager runs with administrator rights."""
+    if not IS_WIN:
+        return 0
+    try:
+        from ctypes import wintypes
+        u = ctypes.windll.user32
+        u.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        u.FindWindowW.restype = wintypes.HWND
+        for cls, title in (("TaskManagerWindow", None), (None, "Task Manager")):
+            h = u.FindWindowW(cls, title)
+            if h and u.IsWindowVisible(h):
+                return int(h)
+    except Exception:
+        pass
+    return 0
+
+
+def win_topmost_of(pids):
+    """Visible always-on-top windows that belong to these process ids (our lock, study room, AI and planner windows)."""
+    out = []
+    if not IS_WIN or not pids:
+        return out
+    try:
+        from ctypes import wintypes
+        u = ctypes.windll.user32
+        u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        u.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        proc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+        def cb(h, _):
+            if u.IsWindowVisible(h):
+                pid = wintypes.DWORD(0)
+                u.GetWindowThreadProcessId(h, ctypes.byref(pid))
+                if pid.value in pids and (u.GetWindowLongW(h, -20) & 0x8):        # WS_EX_TOPMOST
+                    out.append(int(h))
+            return True
+        u.EnumWindows(proc(cb), 0)
+    except Exception:
+        pass
+    return out
+
+
+def win_set_topmost(h, on):
+    try:
+        u = _user32()
+        u.SetWindowPos(h, ctypes.c_void_p(-1 if on else -2), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)   # TOPMOST / NOTOPMOST, no move/size/activate
+    except Exception as e:
+        ds_log(f"taskmgr: could not change a window's layer: {e}")
+
+
 def _user32():
     """user32 with proper 64-bit argument types (without them HWND_TOPMOST = -1 is passed as a 32-bit number and ignored)."""
     from ctypes import wintypes
@@ -8274,17 +8326,52 @@ class App:
             self.__dict__.pop(a, None)
 
     # ---------- main loop
+    def taskmgr_tick(self, now):
+        """Emergency exit: while Task Manager is open the lock screen and the study windows lose 'always on top' and
+        stop raising themselves, so Task Manager shows in front. Everything goes back when it is closed.
+        Returns True while Task Manager is open."""
+        if not IS_WIN:
+            return False
+        if now - getattr(self, "_tm_t", 0) < 0.3:
+            return bool(getattr(self, "_tm_open", False))
+        self._tm_t = now
+        h = win_taskmgr()
+        if h and not getattr(self, "_tm_open", False):
+            self._tm_open = True
+            pids = {os.getpid()}
+            for p in (self.player, getattr(self, "ai_proc", None), getattr(self, "sheet_proc", None)):
+                if p is not None and getattr(p, "pid", None):
+                    pids.add(p.pid)
+            self._tm_wins = [w for w in win_topmost_of(pids)]
+            for w in self._tm_wins:
+                win_set_topmost(w, False)
+            try:
+                if self.lock:
+                    self.lock.attributes("-topmost", False)
+            except Exception:
+                pass
+            ds_log(f"taskmgr: Task Manager {h} is open; {len(self._tm_wins)} window(s) stepped aside")
+        elif not h and getattr(self, "_tm_open", False):
+            self._tm_open = False
+            for w in getattr(self, "_tm_wins", []):
+                if win_window_alive(w):
+                    win_set_topmost(w, True)
+            self._tm_wins = []
+            ds_log("taskmgr: Task Manager closed; the lock is back on top")
+        return bool(getattr(self, "_tm_open", False))
+
     def maintain_lock(self, now, rem, paused):
         alive = self.lecture_tick(now) if self.player_kind else False
         self.chrome_tick()
         self.dl_tick(now)
         owns = (alive and not self.player_helper) or self.ai_alive() or self.chrome_alive() or self.sheet_alive()
+        tm = self.taskmgr_tick(now)
         if not self.lock:
             return
         frac = 1 - rem / max(1, self.phase_total)
         color = WARN if paused else (ACC if self.mode == "self" else VIOLET)
         self.l_ring.set(frac, ms(rem), "PAUSED" if paused else f"SESSION {self.cycle} OF {self.cycles}", color)
-        if not owns and now - getattr(self, "_lift_t", 0) >= 0.35:   # when the player window is on screen, do not cover it
+        if not owns and not tm and now - getattr(self, "_lift_t", 0) >= 0.35:   # when the player window is on screen, do not cover it
             self._lift_t = now
             self.lock.lift()
             self.lock.attributes("-topmost", True)

@@ -148,6 +148,16 @@ def win_set_topmost(h, on):
         ds_log(f"taskmgr: could not change a window's layer: {e}")
 
 
+def win_send_back(h):
+    """Behind every normal window. Taking 'always on top' away is not enough: Windows then puts the window at the TOP
+    of the normal windows, which is still above Task Manager."""
+    try:
+        u = _user32()
+        u.SetWindowPos(h, ctypes.c_void_p(1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)           # HWND_BOTTOM, no move/size/activate
+    except Exception as e:
+        ds_log(f"taskmgr: could not send a window to the back: {e}")
+
+
 def _user32():
     """user32 with proper 64-bit argument types (without them HWND_TOPMOST = -1 is passed as a 32-bit number and ignored)."""
     from ctypes import wintypes
@@ -8345,9 +8355,11 @@ class App:
             self._tm_wins = [w for w in win_topmost_of(pids)]
             for w in self._tm_wins:
                 win_set_topmost(w, False)
+                win_send_back(w)
             try:
                 if self.lock:
                     self.lock.attributes("-topmost", False)
+                    self.lock.lower()
             except Exception:
                 pass
             ds_log(f"taskmgr: Task Manager {h} is open; {len(self._tm_wins)} window(s) stepped aside")

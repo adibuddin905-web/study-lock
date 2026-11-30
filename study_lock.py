@@ -1199,7 +1199,7 @@ button,select,input,textarea{font-family:inherit}
 .pmsg{position:absolute;top:40px;left:0;right:0;text-align:center;color:var(--mut);font-size:14px;padding:0 20px;display:none}
 .tbox{position:absolute;z-index:10;background:rgba(255,255,255,.88);border:1px dashed #4f8cff;color:#000;resize:none;outline:none;font-family:Helvetica,Arial,sans-serif;line-height:1.2;padding:2px;overflow:hidden;user-select:text;-webkit-user-select:text}
 .page canvas.lz{pointer-events:none}
-#ftools{flex:1 1 100%;display:none;flex-wrap:wrap;gap:6px;align-items:center;padding-top:8px;border-top:1px solid var(--line);margin-top:2px}
+#ftools{flex:0 0 auto;display:none;flex-wrap:wrap;gap:6px;align-items:center;padding:6px 10px;background:var(--sur);border-bottom:1px solid var(--line)}
 #fnt{background:var(--sur2);color:var(--text);border:1px solid var(--line);border-radius:7px;font-size:13px;padding:5px;max-width:210px}
 #fsz{width:56px;background:var(--sur2);color:var(--text);border:1px solid var(--line);border-radius:7px;text-align:center;font-size:13px;padding:5px;outline:none}
 #fcol,#fhcol{width:30px;height:26px;padding:0;border:1px solid var(--line);border-radius:6px;background:var(--sur2);cursor:pointer}

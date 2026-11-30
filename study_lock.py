@@ -515,23 +515,157 @@ def clean_daylog(dl, days=None, days_lec=None):
             rec = {"s": float(r["s"])}
             for c in DAY_CATS:
                 rec[c] = _num(r.get(c))
+            if isinstance(r.get("plan"), dict):
+                rec["plan"] = clean_plan(r["plan"])
             out["days"].append(rec)
     out["days"].sort(key=lambda r: r["s"])
     return out
 
 
+LIMIT_CATS = ("pray", "brk")          # Prayer and Break have a limit (staying under it is good)
+TARGET_CATS = ("lec", "self")         # Lecture and Self study have a target (reaching it is good)
+
+
+def clean_plan(p, default_h=DAY_HOURS_DEFAULT):
+    """A Day's plan: its length in hours plus optional targets (lec, self) and limits (pray, brk), all in hours.
+    0 = not set."""
+    p = p if isinstance(p, dict) else {}
+
+    def f(k, lo, hi, d):
+        try:
+            v = float(p.get(k, d))
+        except (TypeError, ValueError):
+            v = d
+        if v != v:
+            v = d
+        return max(lo, min(hi, v))
+    return {"h": f("h", 0.5, 48.0, float(default_h)), "lec": f("lec", 0.0, 48.0, 0.0), "self": f("self", 0.0, 48.0, 0.0),
+            "pray": f("pray", 0.0, 48.0, 0.0), "brk": f("brk", 0.0, 48.0, 0.0)}
+
+
+def plan_of(rec, default_h=DAY_HOURS_DEFAULT):
+    return clean_plan(rec.get("plan"), default_h)
+
+
+def day_end(rec, default_h=DAY_HOURS_DEFAULT):
+    return rec["s"] + plan_of(rec, default_h)["h"] * 3600
+
+
+def new_day_rec(now, plan):
+    return {"s": float(now), "self": 0.0, "lec": 0.0, "pray": 0.0, "brk": 0.0, "plan": dict(plan)}
+
+
 def day_add(dl, cat, sec, now, day_len):
-    """Add `sec` seconds of `cat` to the current Day (starting the next Day when the last one is over)."""
+    """Add `sec` seconds of `cat` to the current Day. When the last Day's own length is over, a NEW session starts the
+    next Day, which copies the previous Day's plan (a session still running at that moment stays in its Day)."""
     if cat not in DAY_CATS or not (sec > 0):
         return None
     days = dl["days"]
     cur = days[-1] if days else None
-    if cur is None or (now >= cur["s"] + day_len and now - dl.get("last", 0.0) > DAY_GAP):
-        cur = {"s": float(now), "self": 0.0, "lec": 0.0, "pray": 0.0, "brk": 0.0}
+    dh = day_len / 3600.0
+    if cur is None or (now >= day_end(cur, dh) and now - dl.get("last", 0.0) > DAY_GAP):
+        cur = new_day_rec(now, plan_of(cur, dh) if cur else clean_plan(None, dh))
         days.append(cur)
     cur[cat] += sec
     dl["last"] = float(now)
     return cur
+
+
+def day_start_next(dl, plan, now):
+    """The 'Next Day' button: start the next Day now with its own plan, even if the last one is not finished.
+    A last Day that is still empty is only re-planned (no empty Days in a row)."""
+    days = dl["days"]
+    plan = clean_plan(plan)
+    if days and day_total(days[-1]) <= 0:
+        days[-1]["plan"], days[-1]["s"] = plan, float(now)
+        return days[-1]
+    rec = new_day_rec(now, plan)
+    days.append(rec)
+    return rec
+
+
+def parse_hours(text):
+    """'' -> 0.0;  '4', '4.5', '4,5', '4h', '4h30', '4h 30m', '45m', '1:30' -> hours;  invalid / over 48 -> None."""
+    t = str(text or "").strip().lower().replace(",", ".")
+    if not t:
+        return 0.0
+    m = re.fullmatch(r"\d+(?:\.\d+)?", t)
+    if m:
+        v = float(t)
+    else:
+        m = re.fullmatch(r"(?:(\d+(?:\.\d+)?)\s*h)?\s*(?:(\d+)\s*(?:m(?:in)?)?)?", t)
+        if m and (m.group(1) or m.group(2)) and not (m.group(2) and not m.group(1) and not t.endswith(("m", "min"))):
+            v = float(m.group(1) or 0) + int(m.group(2) or 0) / 60.0
+        else:
+            m = re.fullmatch(r"(\d+):(\d{1,2})", t)
+            if not m or int(m.group(2)) >= 60:
+                return None
+            v = int(m.group(1)) + int(m.group(2)) / 60.0
+    return v if 0 <= v <= 48 else None
+
+
+def fmt_hours(v):
+    return "" if not v or v <= 0 else f"{v:g}"
+
+
+def pct_txt(x):
+    return f"{int(round(x * 100))}%"
+
+
+def range_report(recs, default_h=DAY_HOURS_DEFAULT):
+    """Totals for some Days measured against their plans: share of the planned hours, targets reached, limits kept."""
+    plan_s = used = study_t = study_a = 0.0
+    sums = {c: 0.0 for c in DAY_CATS}
+    tgt = {c: 0.0 for c in DAY_CATS}
+    act = {c: 0.0 for c in DAY_CATS}       # time on the Days that had a target / limit for that category
+    has_t = False
+    for r in recs:
+        p = plan_of(r, default_h)
+        plan_s += p["h"] * 3600
+        used += day_total(r)
+        for c in DAY_CATS:
+            sums[c] += r[c]
+            if p[c] > 0:
+                tgt[c] += p[c] * 3600
+                act[c] += r[c]
+        zt = (p["lec"] + p["self"]) * 3600
+        has_t = has_t or zt > 0
+        study_t += zt if zt > 0 else p["h"] * 3600
+        study_a += day_study(r)
+    cats = {}
+    for c in DAY_CATS:
+        kind = "limit" if c in LIMIT_CATS else "target"
+        t = tgt[c]
+        cats[c] = {"s": sums[c], "pct": sums[c] / plan_s if plan_s else 0.0, "kind": kind, "target_s": t,
+                   "tpct": act[c] / t if t else None,
+                   "ok": None if not t else (act[c] >= t if kind == "target" else act[c] <= t),
+                   "diff_s": abs(act[c] - t)}
+    return {"plan_s": plan_s, "used_s": used, "used_pct": used / plan_s if plan_s else 0.0, "study_s": study_a,
+            "study_target_s": study_t, "study_pct": study_a / study_t if study_t else 0.0, "study_has_target": has_t,
+            "cats": cats}
+
+
+def cat_note(info):
+    """Short status of one category against its target / limit ('' when none is set)."""
+    if info["target_s"] <= 0:
+        return ""
+    if info["kind"] == "target":
+        return "target done" if info["ok"] else f"{pct_txt(info['tpct'])} of target"
+    return f"{pct_txt(info['tpct'])} of limit" if info["ok"] else f"over limit by {hm(info['diff_s'])}"
+
+
+def day_lines(rec, num, default_h=DAY_HOURS_DEFAULT):
+    """The text of the hover box for one Day: [(line, category-or-None)]."""
+    r = range_report([rec], default_h)
+    out = [(f"Day {num} \u00b7 " + dt.datetime.fromtimestamp(rec["s"]).strftime("%d %b %Y, %I:%M %p"), None),
+           (f"Plan {hm(r['plan_s'])} \u00b7 tracked {hm(r['used_s'])} ({pct_txt(r['used_pct'])})", None),
+           (f"Study {hm(r['study_s'])} of {hm(r['study_target_s'])} "
+            f"{'target' if r['study_has_target'] else 'plan'} ({pct_txt(r['study_pct'])})", None)]
+    for c in DAY_CATS:
+        i = r["cats"][c]
+        note = cat_note(i)
+        out.append((f"{DAY_NAMES[c]} {hm(i['s'])} \u00b7 {pct_txt(i['pct'])} of plan" + (f" \u00b7 {note}" if note else ""), c))
+    return out
 
 
 def day_numbered(dl):
@@ -579,10 +713,11 @@ def day_range(view, n, off, frm, to):
 def day_streaks(recs, now, day_len, thr, rest=86400):
     """(current, best) streak counted in Days with at least `thr` seconds of study. Two Days follow each other
     when the next one starts no later than `rest` seconds after the previous one ended."""
+    dh = day_len / 3600.0
     ok = [day_study(r) >= thr for r in recs]
 
     def linked(i):
-        return recs[i]["s"] <= recs[i - 1]["s"] + day_len + rest
+        return recs[i]["s"] <= day_end(recs[i - 1], dh) + rest
 
     best = run = 0
     for i, g in enumerate(ok):
@@ -593,9 +728,9 @@ def day_streaks(recs, now, day_len, thr, rest=86400):
             run = 0
     cur = 0
     i = len(recs) - 1
-    if i >= 0 and not ok[i] and now < recs[i]["s"] + day_len:
+    if i >= 0 and not ok[i] and now < day_end(recs[i], dh):
         i -= 1                                    # the Day that is still running may yet reach the minimum
-    if i >= 0 and ok[i] and now <= recs[i]["s"] + day_len + rest:
+    if i >= 0 and ok[i] and now <= day_end(recs[i], dh) + rest:
         cur = 1
         while i > 0 and ok[i - 1] and linked(i):
             cur += 1
@@ -685,6 +820,9 @@ def load_data():
     if not lec.get("queue") and lec.get("url") and parse_youtube(lec["url"])[0]:
         lec["queue"] = [lec["url"]]            # the single link of older versions becomes the first lecture
     d["settings"] = new
+    for r in d["daylog"]["days"]:
+        if "plan" not in r:
+            r["plan"] = clean_plan(None, new["day_hours"])
     return d
 
 _SAVE_LOCK = threading.Lock()
@@ -6412,14 +6550,16 @@ class StopwatchView(tk.Frame):
 
 
 class ProgressView(tk.Frame):
-    """Progress by Day (Day 1, Day 2 ...): self study, lecture, prayer and break time."""
+    """Progress by Day (Day 1, Day 2 ...): each Day has its own plan (hours, targets, limits) and is shown as a
+    percentage of it: self study, lecture, prayer and break."""
     VIEWS = (("day", "Day"), ("week", "Week"), ("month", "Month"), ("quarter", "Quarter"), ("custom", "Custom"))
 
     def __init__(self, parent, app):
         super().__init__(parent, bg=BG)
         self.app = app
         self.view, self.off, self.rng, self.nrecs = "day", 0, (0, 0), 0
-        page_header(self, "Progress", "Your Days: self study, lecture, prayer and break time.")
+        self.hits, self.hover = [], None
+        page_header(self, "Progress", "Each Day against its own plan: self study, lecture, prayer and break.")
 
         ctl = tk.Frame(self, bg=BG)
         ctl.pack(fill="x")
@@ -6429,11 +6569,13 @@ class ProgressView(tk.Frame):
             b.pack(side="left", padx=(0, 6))
             self.vbtn[k] = b
         Btn(ctl, "Day settings", app.edit_day_settings, "secondary", size=10, padx=14, pady=6).pack(side="right")
+        Btn(ctl, "Next Day", lambda: app.plan_dialog("next"), "primary", size=10, padx=14, pady=6).pack(
+            side="right", padx=(0, 8))
         self.nav = tk.Frame(ctl, bg=BG)
         self.nav.pack(side="right", padx=(0, 10))
         self.b_prev = Btn(self.nav, "‹", lambda: self.shift(1), "secondary", size=12, padx=12, pady=3)
         self.b_prev.pack(side="left")
-        self.lbl_rng = tk.Label(self.nav, text="", bg=BG, fg=TEXT, font=(FONT, 10, "bold"), width=24)
+        self.lbl_rng = tk.Label(self.nav, text="", bg=BG, fg=TEXT, font=(FONT, 10, "bold"), width=22)
         self.lbl_rng.pack(side="left", padx=6)
         self.b_next = Btn(self.nav, "›", lambda: self.shift(-1), "secondary", size=12, padx=12, pady=3)
         self.b_next.pack(side="left")
@@ -6447,17 +6589,19 @@ class ProgressView(tk.Frame):
 
         grid = tk.Frame(self, bg=BG)
         grid.pack(fill="x", pady=(6, 0))
-        self.stat = {}
-        names = (("study", "Study (self + lecture)", TEXT), ("self", "Self study", ACC), ("lec", "Lecture", VIOLET),
-                 ("pray", "Prayer", WARN), ("brk", "Break", GOOD))
-        for i, (k, name, col) in enumerate(names):
+        self.stat, self.statp = {}, {}
+        names = (("study", "Study (self + lecture)", None), ("self", "Self study", "self"), ("lec", "Lecture", "lec"),
+                 ("pray", "Prayer", "pray"), ("brk", "Break", "brk"))
+        for i, (k, name, ck) in enumerate(names):
             grid.columnconfigure(i, weight=1, uniform="stat")
             o, inn = card(grid, pad=12)
             o.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 8, 0))
             self.stat[k] = tk.Label(inn, text="-", bg=SURFACE, fg=TEXT, font=(FONT, 17, "bold"))
             self.stat[k].pack(anchor="w")
-            tk.Label(inn, text=name.upper(), bg=SURFACE, fg=col if k != "study" else MUTED,
-                     font=(FONT, 8, "bold")).pack(anchor="w", pady=(4, 0))
+            self.statp[k] = tk.Label(inn, text="", bg=SURFACE, fg=MUTED, font=(FONT, 9))
+            self.statp[k].pack(anchor="w")
+            tk.Label(inn, text=name.upper(), bg=SURFACE, fg=self.colors[ck] if ck else MUTED,
+                     font=(FONT, 8, "bold")).pack(anchor="w", pady=(2, 0))
 
         co, ci = card(self, "Days")
         co.pack(fill="both", expand=True, pady=(10, 0))
@@ -6466,23 +6610,28 @@ class ProgressView(tk.Frame):
         for k in DAY_CATS:
             tk.Label(leg, text="■ " + DAY_NAMES[k], bg=SURFACE, fg=self.colors[k],
                      font=(FONT, 9, "bold")).pack(side="left", padx=5)
+        tk.Label(leg, text="- - plan", bg=SURFACE, fg=MUTED, font=(FONT, 9, "bold")).pack(side="left", padx=5)
         self.cv = tk.Canvas(ci, bg=SURFACE, highlightthickness=0, height=170)
         self.cv.pack(fill="both", expand=True)
         self.cv.bind("<Configure>", lambda e: self.draw_chart())
+        self.cv.bind("<Motion>", self.on_hover)
+        self.cv.bind("<Leave>", lambda e: self.on_hover(None))
 
         bot = tk.Frame(self, bg=BG)
         bot.pack(fill="x", pady=(10, 0))
         bot.columnconfigure(0, weight=3, uniform="bot")
         bot.columnconfigure(1, weight=2, uniform="bot")
-        so, si = card(bot, "Summary")
+        so, si = card(bot, "Summary (share of the planned hours)")
         so.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-        self.sbar, self.stxt = {}, {}
+        self.sbar, self.stxt, self.ttxt = {}, {}, {}
         for k in DAY_CATS:
             r = tk.Frame(si, bg=SURFACE)
             r.pack(fill="x", pady=2)
             tk.Label(r, text=DAY_NAMES[k], bg=SURFACE, fg=self.colors[k], font=(FONT, 9, "bold"), width=10,
                      anchor="w").pack(side="left")
-            self.stxt[k] = tk.Label(r, text="", bg=SURFACE, fg=TEXT, font=(FONT, 9), width=15, anchor="e")
+            self.ttxt[k] = tk.Label(r, text="", bg=SURFACE, fg=MUTED, font=(FONT, 9), width=17, anchor="w")
+            self.ttxt[k].pack(side="right")
+            self.stxt[k] = tk.Label(r, text="", bg=SURFACE, fg=TEXT, font=(FONT, 9), width=13, anchor="e")
             self.stxt[k].pack(side="right")
             self.sbar[k] = Bar(r, height=8)
             self.sbar[k].pack(side="left", fill="x", expand=True, padx=6)
@@ -6490,31 +6639,23 @@ class ProgressView(tk.Frame):
                                    wraplength=330)
         self.lbl_legacy.pack(fill="x", pady=(6, 0))
 
-        go, gi = card(bot, "Goal for this Day")
-        go.grid(row=0, column=1, sticky="nsew")
-        row = tk.Frame(gi, bg=SURFACE)
-        row.pack(fill="x")
-        self.goal = Stepper(row, "GOAL (HOURS)", app.data["settings"]["goal"], 1, 24, command=self.on_goal)
-        self.goal.pack(side="left", padx=(0, 14))
-        col = tk.Frame(row, bg=SURFACE)
-        col.pack(side="left", fill="x", expand=True)
-        self.lbl_goal = tk.Label(col, text="", bg=SURFACE, fg=TEXT, font=(FONT, 10, "bold"), anchor="w")
-        self.lbl_goal.pack(fill="x")
-        self.lbl_split = tk.Label(col, text="", bg=SURFACE, fg=MUTED, font=(FONT, 8), anchor="w", wraplength=170,
-                                  justify="left")
-        self.lbl_split.pack(fill="x", pady=(2, 6))
-        self.bar = Bar(col, height=10)
-        self.bar.pack(fill="x")
+        po, pi = card(bot, "Plan")
+        po.grid(row=0, column=1, sticky="nsew")
+        self.lbl_ptitle = tk.Label(pi, text="", bg=SURFACE, fg=TEXT, font=(FONT, 10, "bold"), anchor="w")
+        self.lbl_ptitle.pack(fill="x")
+        self.prow = {}
+        for k in ("study",) + DAY_CATS:
+            self.prow[k] = tk.Label(pi, text="", bg=SURFACE, fg=MUTED, font=(FONT, 9), anchor="w")
+            self.prow[k].pack(fill="x", pady=1)
+        self.bar = Bar(pi, height=10)
+        self.bar.pack(fill="x", pady=(6, 6))
+        self.btn_plan = Btn(pi, "Edit plan", lambda: app.plan_dialog("edit"), "secondary", size=9, padx=12, pady=4)
+        self.btn_plan.pack(anchor="w")
 
     @property
     def colors(self):
         """Read from the current theme every time, so Invert colors recolours the chart too."""
         return {"self": ACC, "lec": VIOLET, "pray": WARN, "brk": GOOD}
-
-    def on_goal(self):
-        self.app.data["settings"]["goal"] = self.goal.get()
-        save_data(self.app.data)
-        self.refresh()
 
     def set_view(self, k):
         if k == self.view:
@@ -6531,14 +6672,27 @@ class ProgressView(tk.Frame):
         self.off = max(0, self.off + direction * span)
         self.refresh()
 
+    def focus_index(self):
+        """0-based index of the Day the Plan card and 'Edit plan' are about: the Day shown in Day view, else the latest."""
+        n = self.nrecs
+        if not n:
+            return None
+        if self.view == "day" and self.rng[0]:
+            return self.rng[0] - 1
+        return n - 1
+
     @staticmethod
     def _fmt_date(rec):
         return dt.datetime.fromtimestamp(rec["s"]).strftime("%d %b")
+
+    def _note_color(self, info):
+        return MUTED if info["ok"] is None else (GOOD if info["ok"] else DANGER)
 
     def refresh(self):
         app = self.app
         recs = app.day_recs()
         n = self.nrecs = len(recs)
+        dh = app.day_len() / 3600.0
         if self.view != "custom":
             self.off = max(0, min(self.off, max(0, n - 1)))
         for s in (self.s_from, self.s_to):
@@ -6546,8 +6700,8 @@ class ProgressView(tk.Frame):
         a, b = day_range(self.view, n, self.off, self.s_from.peek(), self.s_to.peek())
         self.rng = (a, b)
         sel = recs[a - 1:b] if n else []
-        sums = day_sums(sel)
-        tot = sum(sums.values())
+        rep = range_report(sel, dh)
+        plan = rep["plan_s"]
         for k, b_ in self.vbtn.items():
             b_.set_kind("primary" if k == self.view else "secondary")
         if self.view == "custom":
@@ -6559,42 +6713,70 @@ class ProgressView(tk.Frame):
             self.b_prev.enable(self.off < n - 1)
             self.b_next.enable(self.off > 0)
         if not n:
-            head, sub = "No Days yet", "Day 1 starts with your next study session."
+            head, sub = "No Days yet", "Day 1 starts with your next study session, or press Next Day to plan it first."
         elif a == b:
             head = f"Day {a} · {self._fmt_date(sel[0])}"
-            sub = f"Day {a} started on {dt.datetime.fromtimestamp(sel[0]['s']).strftime('%A, %d %B %Y at %H:%M')}."
+            sub = (f"Day {a} started {dt.datetime.fromtimestamp(sel[0]['s']).strftime('%A, %d %B %Y at %H:%M')}. "
+                   f"Plan {hm(plan)} · tracked {hm(rep['used_s'])} ({pct_txt(rep['used_pct'])} of the plan)")
         else:
             head = f"Days {a} – {b}"
-            sub = (f"Day {a} ({self._fmt_date(sel[0])}) to Day {b} ({self._fmt_date(sel[-1])}) · "
-                   f"{b - a + 1} Days · {hm(tot)} counted in total")
+            sub = (f"Day {a} ({self._fmt_date(sel[0])}) to Day {b} ({self._fmt_date(sel[-1])}) · {b - a + 1} Days · "
+                   f"plan {hm(plan)} · tracked {hm(rep['used_s'])} ({pct_txt(rep['used_pct'])} of the plan)")
         self.lbl_rng.config(text=head)
         self.lbl_sub.config(text=sub)
-        self.stat["study"].config(text=hm(sums["self"] + sums["lec"]))
+        self.stat["study"].config(text=hm(rep["study_s"]))
+        self.statp["study"].config(text=(pct_txt(rep["study_s"] / plan) + " of plan") if plan else "")
         for k in DAY_CATS:
-            self.stat[k].config(text=hm(sums[k]))
-            frac = (sums[k] / tot) if tot > 0 else 0.0
-            self.sbar[k].set(frac, self.colors[k])
-            self.stxt[k].config(text=f"{hm(sums[k])} · {int(round(frac * 100))}%")
+            i = rep["cats"][k]
+            self.stat[k].config(text=hm(i["s"]))
+            self.statp[k].config(text=(pct_txt(i["pct"]) + " of plan") if plan else "")
+            self.sbar[k].set(min(1.0, i["pct"]), self.colors[k])
+            self.stxt[k].config(text=f"{hm(i['s'])} · {pct_txt(i['pct'])}")
+            self.ttxt[k].config(text=cat_note(i), fg=self._note_color(i))
         lg = app.daylog().get("legacy", {})
         old = lg.get("self", 0) + lg.get("lec", 0)
         self.lbl_legacy.config(text=(f"Earlier study from before Days were introduced: {hm(old)} "
                                      f"(not part of any Day)." if old >= 60 else ""))
-        cd = app.cur_day()
-        t = day_study(cd[1]) if cd else 0.0
-        goal = self.goal.peek() * 3600
-        done = t >= goal
-        self.bar.set(t / goal, GOOD if done else ACC)
-        if cd:
-            self.lbl_goal.config(text=f"Day {cd[0]}: {hm(t)} of {hm(goal)}" + ("  ·  reached" if done else ""))
-            self.lbl_split.config(text=f"Self study {hm(cd[1]['self'])}  ·  Lecture {hm(cd[1]['lec'])}")
-        else:
-            self.lbl_goal.config(text=f"No Day running · goal {hm(goal)}")
-            self.lbl_split.config(text=f"Your next session starts Day {n + 1}.")
+        self._refresh_plan_card(recs, dh)
         self.draw_chart()
+
+    def _refresh_plan_card(self, recs, dh):
+        idx = self.focus_index()
+        if idx is None:
+            self.lbl_ptitle.config(text="No Day yet")
+            for k, l in self.prow.items():
+                l.config(text="Press Next Day to plan one." if k == "study" else "", fg=MUTED)
+            self.bar.set(0.0, ACC)
+            return
+        r = range_report([recs[idx]], dh)
+        self.lbl_ptitle.config(text=f"Day {idx + 1} · plan {hm(r['plan_s'])}")
+        st_done = r["study_s"] >= r["study_target_s"]
+        self.prow["study"].config(text=f"Study {hm(r['study_s'])} of {hm(r['study_target_s'])} "
+                                       f"{'target' if r['study_has_target'] else 'plan'} ({pct_txt(r['study_pct'])})",
+                                  fg=GOOD if st_done else TEXT)
+        for k in DAY_CATS:
+            i = r["cats"][k]
+            note = cat_note(i)
+            tgt = f" of {hm(i['target_s'])}" if i["target_s"] > 0 else ""
+            self.prow[k].config(text=f"{DAY_NAMES[k]} {hm(i['s'])}{tgt}" + (f" · {note}" if note else ""),
+                                fg=self._note_color(i) if note else MUTED)
+        self.bar.set(min(1.0, r["study_pct"]), GOOD if st_done else ACC)
+
+    def on_hover(self, e):
+        nh = None
+        if e is not None:
+            for x0, x1, num, _rec in self.hits:
+                if x0 <= e.x < x1:
+                    nh = num
+                    break
+        if nh != self.hover:
+            self.hover = nh
+            self.draw_chart()
 
     def draw_chart(self):
         cv, app = self.cv, self.app
         cv.delete("all")
+        self.hits = []
         w, h = cv.winfo_width(), cv.winfo_height()
         if w < 80 or h < 80:
             return
@@ -6606,7 +6788,8 @@ class ProgressView(tk.Frame):
                            fill=MUTED, font=(FONT, 10))
             return
         n = len(sel)
-        mx = max(max(day_total(r) for r in sel) / 3600, 1.0)
+        dh = app.day_len() / 3600.0
+        mx = max(max(max(day_total(r) / 3600, plan_of(r, dh)["h"]) for r in sel), 1.0)
         left, pad_b, pad_t = 34, 40, 22
         plot_h = h - pad_b - pad_t
         y_base = h - pad_b
@@ -6623,8 +6806,9 @@ class ProgressView(tk.Frame):
         open_n = app.cur_day()[0] if app.cur_day() else -1
         for i, r in enumerate(sel):
             num = a + i
-            x0 = x_start + i * slot + slot * 0.18
-            x1 = x_start + (i + 1) * slot - slot * 0.18
+            sx0 = x_start + i * slot
+            x0, x1 = sx0 + slot * 0.18, sx0 + slot * 0.82
+            self.hits.append((sx0, sx0 + slot, num, r))
             y = y_base
             for k in DAY_CATS:
                 hh = r[k] / 3600
@@ -6632,6 +6816,8 @@ class ProgressView(tk.Frame):
                     y2 = y - plot_h * hh / mx
                     cv.create_rectangle(x0, y2, x1, y, fill=self.colors[k], outline="")
                     y = y2
+            yp = y_base - plot_h * plan_of(r, dh)["h"] / mx
+            cv.create_line(x0 - 3, yp, x1 + 3, yp, fill=MUTED, dash=(3, 3))
             if day_total(r) > 0 and slot >= 26:
                 cv.create_text((x0 + x1) / 2, y - 9, text=f"{day_total(r) / 3600:.1f}", fill=TEXT,
                                font=(FONT, 8, "bold"))
@@ -6641,6 +6827,26 @@ class ProgressView(tk.Frame):
                                fill=TEXT if cur else MUTED, font=(FONT, 8, "bold" if cur else "normal"))
                 cv.create_text((x0 + x1) / 2, h - 9, text=self._fmt_date(r), fill=TEXT if cur else MUTED,
                                font=(FONT, 8, "bold" if cur else "normal"))
+        self._draw_tooltip(w, h, dh)
+
+    def _draw_tooltip(self, w, h, dh):
+        hit = next((x for x in self.hits if x[2] == self.hover), None)
+        if not hit:
+            return
+        sx0, sx1, num, rec = hit
+        lines = day_lines(rec, num, dh)
+        bw = max(len(t) for t, _ in lines) * 6.3 + 22
+        bh = len(lines) * 17 + 12
+        x = sx1 + 4
+        if x + bw > w - 4:
+            x = sx0 - bw - 4
+        x = max(4, x)
+        y = max(4, min(8, h - bh - 4))
+        cv = self.cv
+        cv.create_rectangle(x, y, x + bw, y + bh, fill=SURFACE2, outline=BORDER)
+        for i, (t, c) in enumerate(lines):
+            cv.create_text(x + 10, y + 12 + i * 17, text=t, anchor="w",
+                           fill=self.colors[c] if c else TEXT, font=(FONT, 9, "bold" if i == 0 else "normal"))
 
 
 # ----------------------------------------------------------------- live recolouring (Invert colors)
@@ -7185,9 +7391,78 @@ class App:
             return None
         now = time.time()
         r = recs[-1]
-        if now < r["s"] + self.day_len() or now - self.daylog().get("last", 0.0) <= 60:
+        if now < day_end(r, self.day_len() / 3600.0) or now - self.daylog().get("last", 0.0) <= 60:
             return len(recs), r
         return None
+
+    def start_next_day(self, plan):
+        """Start the next Day now (the 'Next Day' button). Returns its number."""
+        rec = day_start_next(self.daylog(), plan, time.time())
+        save_data(self.data)
+        self.refresh_progress()
+        return next((i + 1 for i, r in enumerate(self.day_recs()) if r is rec), None)
+
+    def plan_dialog(self, mode):
+        """mode 'next': start the next Day with its own hours, targets and limits. mode 'edit': change the plan of
+        the Day shown on the Progress page."""
+        recs = self.day_recs()
+        dh = self.day_len() / 3600.0
+        if mode == "edit":
+            idx = self.prog_view.focus_index()
+            if idx is None:
+                messagebox.showinfo(APP_NAME, "There is no Day yet. Start a session or press Next Day.")
+                return
+            rec = recs[idx]
+            base, title, ok_text = plan_of(rec, dh), f"Plan for Day {idx + 1}", "Save"
+        else:
+            rec = None
+            base = plan_of(recs[-1], dh) if recs else clean_plan(None, dh)
+            title = ok_text = f"Start Day {len(recs) + 1}"
+        w = tk.Toplevel(self.root)
+        w.title(title)
+        w.configure(bg=BG)
+        tk.Label(w, text=title, bg=BG, fg=TEXT, font=(FONT, 14, "bold")).pack(anchor="w", padx=18, pady=(16, 2))
+        tk.Label(w, text=("Hours such as 4, 4.5, 4h30 or 1:30. Leave a target or limit empty if you don't want one.\n"
+                          "Lecture and Self study have TARGETS (reach them). Prayer and Break have LIMITS (stay under them)."),
+                 bg=BG, fg=MUTED, font=(FONT, 9), justify="left").pack(anchor="w", padx=18, pady=(0, 10))
+        fields = (("h", "Day length (hours)"), ("lec", "Lecture target (hours)"), ("self", "Self study target (hours)"),
+                  ("pray", "Prayer limit (hours)"), ("brk", "Break limit (hours)"))
+        vars_ = {}
+        grid = tk.Frame(w, bg=BG)
+        grid.pack(anchor="w", padx=18)
+        for r_, (k, label) in enumerate(fields):
+            tk.Label(grid, text=label, bg=BG, fg=TEXT, font=(FONT, 10, "bold"), width=24, anchor="w").grid(
+                row=r_, column=0, pady=4, sticky="w")
+            vars_[k] = tk.StringVar(value=fmt_hours(base[k]))
+            tk.Entry(grid, textvariable=vars_[k], width=10, bg=SURFACE2, fg=TEXT, insertbackground=TEXT, relief="flat",
+                     font=(FONT, 11), justify="center").grid(row=r_, column=1, ipady=4, padx=(8, 0))
+        msg = tk.Label(w, text="", bg=BG, fg=WARN, font=(FONT, 9), anchor="w", justify="left")
+        msg.pack(fill="x", padx=18, pady=(8, 0))
+
+        def ok():
+            vals = {}
+            for k, label in fields:
+                v = parse_hours(vars_[k].get())
+                if v is None or (k == "h" and v < 0.5):
+                    msg.config(text=f"'{vars_[k].get()}' is not valid for {label}. "
+                                    + ("Use at least 0.5 hours." if k == "h" else "Use hours such as 4, 4.5 or 1:30 (up to 48)."))
+                    return
+                vals[k] = v
+            plan = clean_plan(vals)
+            if rec is not None:
+                rec["plan"] = plan
+                save_data(self.data)
+                self.refresh_progress()
+            else:
+                self.start_next_day(plan)
+                self.prog_view.view, self.prog_view.off = "day", 0
+                self.refresh_progress()
+            w.destroy()
+
+        row = tk.Frame(w, bg=BG)
+        row.pack(fill="x", padx=18, pady=(8, 16))
+        Btn(row, ok_text, ok, "primary").pack(side="left")
+        Btn(row, "Cancel", w.destroy, "secondary").pack(side="right")
 
     def streaks(self):
         return day_streaks(self.day_recs(), time.time(), self.day_len(), STREAK_MIN_MINUTES * 60)
@@ -7206,10 +7481,12 @@ class App:
         w = tk.Toplevel(self.root)
         w.title("Day settings")
         w.configure(bg=BG)
-        tk.Label(w, text="A Day starts with your first study session and lasts this long. A session that is still\n"
-                         "running when the time is over stays in the same Day; the next session starts the next Day.",
+        tk.Label(w, text="A Day starts with your first study session. This is the length of the FIRST Day; every later Day\n"
+                         "copies the previous Day's plan. Change a Day's hours and targets with Edit plan, or start the\n"
+                         "next Day early with the Next Day button. A session still running when the time is over stays\n"
+                         "in its Day; the next session starts the next Day.",
                  bg=BG, fg=MUTED, font=(FONT, 9), justify="left").pack(anchor="w", padx=16, pady=(14, 8))
-        s_len = Stepper(w, "DAY LENGTH (HOURS)", max(1, min(48, int(st.get("day_hours", DAY_HOURS_DEFAULT)))), 1, 48, bg=BG)
+        s_len = Stepper(w, "FIRST DAY LENGTH (HOURS)", max(1, min(48, int(st.get("day_hours", DAY_HOURS_DEFAULT)))), 1, 48, bg=BG)
         s_len.pack(anchor="w", padx=16)
         tk.Label(w, text="Day 1 starts on (YYYY-MM-DD or DD-MM-YYYY, empty = from the first recorded Day):", bg=BG,
                  fg=TEXT, font=(FONT, 10, "bold")).pack(anchor="w", padx=16, pady=(14, 4))

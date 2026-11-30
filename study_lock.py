@@ -981,16 +981,17 @@ html,body{height:100%;margin:0;background:var(--bg);color:var(--text);font-famil
 button,select,input,textarea{font-family:inherit}
 ::-webkit-scrollbar{width:12px;height:12px}::-webkit-scrollbar-thumb{background:#3a414b;border-radius:8px;border:3px solid transparent;background-clip:content-box}::-webkit-scrollbar-track{background:transparent}
 /* ---- top bar ---- */
-#bar{flex:0 0 54px;display:flex;align-items:center;gap:10px;padding:0 12px;background:var(--sur);border-bottom:1px solid var(--line);position:relative;z-index:50}
+#bar{flex:0 0 auto;min-height:54px;display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;padding:5px 10px;background:var(--sur);border-bottom:1px solid var(--line);position:relative;z-index:50}
 #prog{position:absolute;left:0;bottom:-1px;height:3px;width:0;background:var(--accent)}
-.brand{font-weight:700;font-size:15px}
+.brand{font-weight:700;font-size:15px;white-space:nowrap}
 .chip{font-size:11px;font-weight:700;color:var(--accent);background:rgba(140,140,255,.13);padding:5px 10px;border-radius:999px;white-space:nowrap}
 #timer{font-size:24px;font-weight:700;font-variant-numeric:tabular-nums;min-width:74px}
-.sp{flex:1}
+.sp{flex:1 1 0;min-width:0}
+#pbtn,#brkbtn{flex:0 0 auto}
 .seg{display:flex;background:var(--sur2);border-radius:10px;padding:3px;gap:2px}
 .seg button{border:0;background:transparent;color:var(--mut);font-size:12px;font-weight:700;padding:6px 11px;border-radius:8px;cursor:pointer}
 .seg button.on{background:var(--accent);color:#fff}
-.b{border:0;border-radius:9px;background:var(--sur2);color:var(--text);font-size:13px;font-weight:600;padding:8px 13px;cursor:pointer;white-space:nowrap}
+.b{border:0;border-radius:9px;background:var(--sur2);color:var(--text);font-size:13px;font-weight:600;padding:8px 11px;cursor:pointer;white-space:nowrap}
 .b:hover{filter:brightness(1.25)}
 .b.acc{background:var(--accent);color:#fff}
 .b.warn{background:#3b2a08;color:var(--warn)}

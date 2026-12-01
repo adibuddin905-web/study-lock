@@ -1262,7 +1262,8 @@ body.inv #yt,body.inv .page,body.inv #ya,body.inv #dsov{filter:invert(1) hue-rot
  <div id="bar">
   <span class="brand" id="brand">Study</span><span class="chip" id="phase">Session</span>
   <b id="timer">--:--</b>
-  <button class="b acc" id="exitb" style="display:none" onclick="studyExit()">Exit &amp; start break</button>
+  <button class="b" id="sbrk" style="display:none" onclick="startBreak()" title="Take your break now, then the next session starts">Start break</button>
+  <button class="b acc" id="exitb" style="display:none" onclick="studyExit()" title="End the whole session">Exit</button>
   <button class="b" id="plnb" onclick="api('/planner',{})" title="Open your planner sheet in a window">Planner</button>
   <button class="b" id="toself" style="display:none" onclick="toSelf()">Switch to Self study (Tapasya)</button>
   <div style="position:relative"><button class="b" id="extb" onclick="toggleExt()">+ Time</button>
@@ -1404,7 +1405,8 @@ var toSelfAsk=0;
 function toSelf(){var b=$('toself');if(!toSelfAsk){toSelfAsk=1;b.textContent='Sure? Click again';b.className='b acc';
  setTimeout(function(){toSelfAsk=0;b.textContent='Switch to Self study (Tapasya)';b.className='b';},4000);return;}
  toSelfAsk=0;api('/to_self',{});toast('Switching to self study (Tapasya)...',3000);}
-function studyExit(){api('/study_exit',{});toast('Closing the study room...',2500);}
+function studyExit(){api('/study_exit',{});toast('Ending the session...',2500);}
+function startBreak(){api('/start_break',{});toast('Starting your break...',2500);}
 function extendCustom(){var m=parseInt($('extn').value,10);if(!m||m<1)return;$('extn').value='';extend(Math.min(180,m));}
 $('extn').addEventListener('keydown',function(e){if(e.key==='Enter')extendCustom();});
 function toggleDrawer(){var d=$('drawer');d.style.display=d.style.display==='block'?'none':'block';if(d.style.display==='block')$('inp').focus();}
@@ -2486,14 +2488,16 @@ function sync(s){
 }
 function renderTop(){
  if(!S)return;
- var paused=(S.phase==='paused'),rem=paused?S.paused_rem:(S.phase_end-Date.now())/1000,done=!!S.study_wait&&!paused;
- if(done)rem=0;
- $('exitb').style.display=done?'':'none';$('toself').style.display=(S.mode==='lecture'&&(S.phase==='study'||S.phase==='paused'))?'':'none';
- $('timer').textContent=tm(rem);
- var low=!paused&&rem<=60&&(rem>0||done);$('timer').style.color=low?'#d29922':'';$('extb').className='b'+(low?' acc':'');
- $('phase').textContent=paused?'Paused':(done?'Time is up':('Session '+S.cycle+' of '+S.cycles));
- var f=1-rem/Math.max(1,S.phase_total);$('prog').style.width=Math.max(0,Math.min(1,f))*100+'%';
- $('prog').style.background=paused?'#d29922':'';
+ var paused=(S.phase==='paused'),over=!!S.study_wait,rem=paused?S.paused_rem:(S.phase_end-Date.now())/1000;
+ var ot=over?Math.max(0,-rem):0,show=over&&!paused;   // overtime: the clock counts UP and counts as study time
+ if(!over&&rem<0)rem=0;
+ $('exitb').style.display=show?'':'none';$('sbrk').style.display=(show&&S.cycle<S.cycles)?'':'none';
+ $('toself').style.display=(S.mode==='lecture'&&(S.phase==='study'||S.phase==='paused'))?'':'none';
+ $('timer').textContent=over?('+'+tm(ot)):tm(rem);
+ var low=!over&&!paused&&rem<=60&&rem>0;$('timer').style.color=over?'#3fb950':(low?'#d29922':'');$('extb').className='b'+((low||over)?' acc':'');
+ $('phase').textContent=paused?(over?'Paused \u00b7 overtime':'Paused'):(over?'Overtime':('Session '+S.cycle+' of '+S.cycles));
+ var f=over?1:1-rem/Math.max(1,S.phase_total);$('prog').style.width=Math.max(0,Math.min(1,f))*100+'%';
+ $('prog').style.background=paused?'#d29922':(over?'#3fb950':'');
 }
 api('/state').then(function(s){
  S=s;hasVideo=!!S.has_video;hasPdf=(S.pdfs||[]).length>0;ratio=S.split||55;swap=!!S.swap;
@@ -5339,6 +5343,8 @@ class LectureServer:
                         a.q_cmds.put(("extend", body.get("minutes")))
                     elif path == "/study_exit":
                         a.q_cmds.put(("studyexit",))
+                    elif path == "/start_break":
+                        a.q_cmds.put(("startbreak",))
                     elif path == "/planner":
                         a.q_cmds.put(("planner",))
                     elif path == "/to_self":
@@ -6887,7 +6893,7 @@ def recolor(widget, mp):
 
 
 # ----------------------------------------------------------------- application
-LOCK_ATTRS = ("l_exit", "l_ring", "l_msg", "l_entry", "l_lb", "l_count", "l_play", "l_vol", "lv_doubt", "l_prayer",
+LOCK_ATTRS = ("l_exit", "l_startbrk", "l_need", "l_ring", "l_msg", "l_entry", "l_lb", "l_count", "l_play", "l_vol", "lv_doubt", "l_prayer",
               "l_extra", "v_ext", "calc_box", "l_audio_lbl", "l_inv", "l_break")
 
 
@@ -7996,6 +8002,8 @@ class App:
                 self.lecture_to_self()
             elif isinstance(c, tuple) and c[0] == "studyexit":
                 self.study_exit()
+            elif isinstance(c, tuple) and c[0] == "startbreak":
+                self.start_break_now()
             elif isinstance(c, tuple) and c[0] == "chrome":
                 self.open_chrome(c[1])
             elif isinstance(c, tuple) and c[0] == "aiopen":
@@ -8157,20 +8165,47 @@ class App:
         if self.pdf_notices:
             self.root.after(400, self.flush_pdf_notices)
 
+    def over_buttons(self, show):
+        """Lock screen: 'Start break' (only while more sessions remain) and 'Exit' during overtime."""
+        if not (self.lock and hasattr(self, "l_exit")):
+            return
+        sb = self.__dict__.get("l_startbrk")
+        for b in (sb, self.l_exit):
+            if b is not None:
+                b.pack_forget()
+        if show:
+            anchor = self.__dict__.get("l_need")
+            kw = {"before": anchor} if anchor is not None else {}
+            if sb is not None and self.cycle < self.cycles:
+                sb.pack(side="left", padx=(0, 10), **kw)
+            self.l_exit.pack(side="left", padx=(0, 16), **kw)
+
     def study_end_wait(self):
-        """The study time is over. Nothing closes: the room (and the lock screen) stay until the student chooses to
-        Exit, or adds more time. Study time stops counting."""
+        """The study time is over. Nothing closes: the clock keeps going as OVERTIME and every minute still counts as
+        study time. The student decides: start the break (while sessions remain), add time, or Exit."""
         self.study_wait = True
         save_data(self.data)
         self.refresh_progress()
         self.beep()
-        if self.lock and hasattr(self, "l_exit"):
-            self.l_exit.pack(side="left", padx=(0, 16))
-            if hasattr(self, "l_msg"):
-                self.l_msg.config(text="Study time is over. Stay as long as you like, add more time, or press Exit to start your break.")
+        self.over_buttons(True)
+        if self.lock and hasattr(self, "l_msg"):
+            more = " Start your break," if self.cycle < self.cycles else ""
+            self.l_msg.config(text=f"Time is up, but you can keep going: overtime counts as study time.{more} add more time, or Exit.")
 
     def study_exit(self):
+        """Exit during overtime: the whole session ends (no break is forced on the student)."""
         if self.phase == "study" and getattr(self, "study_wait", False):
+            last = self.cycle >= self.cycles
+            self.study_wait = False
+            self.leave_study_screen()
+            save_data(self.data)
+            self.end_all("All sessions complete. Great work!" if last else "Session ended.")
+            self.show_main()
+            self.views["lecture"].update_lec_label()
+
+    def start_break_now(self):
+        """'Start break' during overtime (only while more sessions remain): the normal break, then the next session."""
+        if self.phase == "study" and getattr(self, "study_wait", False) and self.cycle < self.cycles:
             self.finish_study()
 
     def finish_study(self):
@@ -8194,11 +8229,12 @@ class App:
     def pause_session(self, kind="prayer"):
         """Prayer break / Break: freeze timer, study counting, audio and video. The screen stays locked.
         The paused time is counted as Prayer or Break in the current Day."""
-        if self.phase not in ("study", "break") or getattr(self, "study_wait", False):
+        if self.phase not in ("study", "break"):
             return
         self.pause_kind = "break" if kind == "break" else "prayer"
         now = time.time()
-        self.paused_rem = max(1.0, self.phase_end - now)
+        # in overtime the remaining time is negative: keep it, so Resume goes back to counting overtime
+        self.paused_rem = (self.phase_end - now) if getattr(self, "study_wait", False) else max(1.0, self.phase_end - now)
         self.paused_at = now
         self.resume_phase = self.phase
         self.phase = "paused"
@@ -8250,16 +8286,22 @@ class App:
         except (TypeError, ValueError):
             return False
         if self.phase == "study" and getattr(self, "study_wait", False):
-            self.study_wait = False                       # more time: back to studying
-            self.phase_end = time.time() + m * 60
-            self.last_tick = time.time()
-            if self.lock and hasattr(self, "l_exit"):
-                self.l_exit.pack_forget()
-                if hasattr(self, "l_msg"):
-                    self.l_msg.config(text="Stay focused. Write doubts below and clear them in your break.")
+            now = time.time()                             # +Time on top of the overtime already studied:
+            self.phase_total += max(0.0, now - self.phase_end)    # (e.g. 62 min passed + 10 = 72 min in total)
+            self.study_wait = False
+            self.phase_end = now + m * 60
+            self.last_tick = now
+            self.over_buttons(False)
+            if self.lock and hasattr(self, "l_msg"):
+                self.l_msg.config(text="Stay focused. Write doubts below and clear them in your break.")
         elif self.phase == "study":
             self.phase_end += m * 60
         elif self.phase == "paused" and self.resume_phase == "study":
+            if getattr(self, "study_wait", False):        # paused during overtime: same rule
+                self.phase_total += max(0.0, -self.paused_rem)
+                self.study_wait = False
+                self.paused_rem = 0.0
+                self.over_buttons(False)
             self.paused_rem += m * 60
         else:
             return False
@@ -8585,10 +8627,11 @@ class App:
 
         erow = tk.Frame(box, bg=LOCK_BG)
         erow.pack(pady=(16, 0))
-        self.l_exit = Btn(erow, "Exit & start break", self.study_exit, "success")
-        if getattr(self, "study_wait", False):
-            self.l_exit.pack(side="left", padx=(0, 16))
-        tk.Label(erow, text="Need more time?", bg=LOCK_BG, fg=MUTED, font=(FONT, 10)).pack(side="left", padx=(0, 10))
+        self.l_startbrk = Btn(erow, "Start break", self.start_break_now, "success")
+        self.l_exit = Btn(erow, "Exit", self.study_exit, "danger")
+        self.l_need = tk.Label(erow, text="Need more time?", bg=LOCK_BG, fg=MUTED, font=(FONT, 10))
+        self.l_need.pack(side="left", padx=(0, 10))
+        self.over_buttons(getattr(self, "study_wait", False))
         for m in (5, 10, 15):
             Btn(erow, f"+{m} min", lambda m=m: self.extend_session(m), "secondary", size=9, padx=12,
                 pady=6).pack(side="left", padx=3)
@@ -8658,9 +8701,13 @@ class App:
         tm = self.taskmgr_tick(now)
         if not self.lock:
             return
-        frac = 1 - rem / max(1, self.phase_total)
-        color = WARN if paused else (ACC if self.mode == "self" else VIOLET)
-        self.l_ring.set(frac, ms(rem), "PAUSED" if paused else f"SESSION {self.cycle} OF {self.cycles}", color)
+        if getattr(self, "study_wait", False):       # overtime: the clock counts UP and every minute is study time
+            self.l_ring.set(1.0, "+" + ms(max(0.0, -rem)), "PAUSED \u00b7 OVERTIME" if paused else "OVERTIME",
+                            WARN if paused else GOOD)
+        else:
+            frac = 1 - rem / max(1, self.phase_total)
+            color = WARN if paused else (ACC if self.mode == "self" else VIOLET)
+            self.l_ring.set(frac, ms(rem), "PAUSED" if paused else f"SESSION {self.cycle} OF {self.cycles}", color)
         if not owns and not tm and now - getattr(self, "_lift_t", 0) >= 0.35:   # when the player window is on screen, do not cover it
             self._lift_t = now
             self.lock.lift()
@@ -8686,14 +8733,11 @@ class App:
 
         if self.phase == "study":
             waiting = getattr(self, "study_wait", False)
-            if not waiting:
-                self.add_study(d)
-            rem = self.phase_end - now
-            self.maintain_lock(now, max(0.0, rem) if waiting else rem, False)
+            self.add_study(d)                       # overtime counts as study time too
+            rem = self.phase_end - now              # negative while in overtime
+            self.maintain_lock(now, rem, False)
             if rem <= 0 and not waiting:
                 self.study_end_wait()
-            elif waiting:
-                pass
             elif now - self.last_save > 20:
                 save_data(self.data)
                 self.last_save = now
